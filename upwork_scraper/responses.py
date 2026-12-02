@@ -6,6 +6,7 @@ import json
 import logging
 import time
 from collections.abc import Callable
+from dataclasses import dataclass, field
 from datetime import datetime
 from urllib.parse import urlsplit
 
@@ -17,6 +18,24 @@ BACKGROUND_LOG_LIMIT = 20
 SUMMARY_GROUP_LIMIT = 10
 # Clock readings outside 0..this are treated as unknown rather than formatted.
 LATEST_CLOCK_VALUE = 4e9
+
+
+@dataclass
+class _CappedGroup:
+    """What the summary needs of one group, whatever the number of refusals."""
+
+    count: int = 0
+    first: float | None = None
+    last: float | None = None
+    # Step names in force at the response times; None stands for unknown.
+    steps: set[str | None] = field(default_factory=set)
+
+    def add(self, when: float | None, step: str | None) -> None:
+        self.count += 1
+        self.steps.add(step)
+        if when is not None:
+            self.first = when if self.first is None else min(self.first, when)
+            self.last = when if self.last is None else max(self.last, when)
 
 
 class ResponseRecorder:
@@ -38,7 +57,7 @@ class ResponseRecorder:
         self._refused: list[dict] = []
         self._background_logged = 0
         # Refusals over the line cap, grouped by status and sanitized URL.
-        self._capped: dict[tuple[int, str], list[float | None]] = {}
+        self._capped: dict[tuple[int, str], _CappedGroup] = {}
         # Per request ID: the latest URL, type and clock pair (wall and monotonic),
         # refusals seen only as extra information so far, the monotonic time of a
         # failure, and requests that need no further background line.
@@ -65,7 +84,8 @@ class ResponseRecorder:
         if driver is None:
             return
         try:
-            entries = driver.get_log("performance")
+            # Read it all here: a missing or broken result must fail inside the guard.
+            entries = list(driver.get_log("performance"))
         except Exception:
             # Diagnostics only: a dead or unsupporting driver must not replace
             # the error that is being reported.
@@ -184,7 +204,8 @@ class ResponseRecorder:
         for record in self._refused:
             if self._background_logged >= BACKGROUND_LOG_LIMIT:
                 group = (record["status"], _without_secrets(record["url"]))
-                self._capped.setdefault(group, []).append(record["time"])
+                when = record["time"]
+                self._capped.setdefault(group, _CappedGroup()).add(when, self._step_at(when))
                 continue
             self._background_logged += 1
             logger.info(
@@ -207,35 +228,33 @@ class ResponseRecorder:
         if not self._capped:
             return
         # Largest groups first; equal ones stay in the order they appeared.
-        groups = sorted(self._capped.items(), key=lambda item: len(item[1]), reverse=True)
+        groups = sorted(self._capped.items(), key=lambda item: item[1].count, reverse=True)
         self._capped = {}
         logger.info(
             "%d more refused background responses not logged",
-            sum(len(times) for _group, times in groups),
+            sum(group.count for _key, group in groups),
         )
-        for (status, url), times in groups[:SUMMARY_GROUP_LIMIT]:
-            known = [when for when in times if when is not None]
+        for (status, url), group in groups[:SUMMARY_GROUP_LIMIT]:
             logger.info(
                 "Not logged: %s x%d for %s (first=%s, last=%s, steps=%s)",
                 status,
-                len(times),
+                group.count,
                 url,
-                _shown(min(known, default=None)),
-                _shown(max(known, default=None)),
-                self._steps_seen(times),
+                _shown(group.first),
+                _shown(group.last),
+                self._steps_seen(group.steps),
             )
         rest = groups[SUMMARY_GROUP_LIMIT:]
         if rest:
             logger.info(
                 "Not logged: %d more in %d other groups",
-                sum(len(times) for _group, times in rest),
+                sum(group.count for _key, group in rest),
                 len(rest),
             )
 
-    def _steps_seen(self, times: list[float | None]) -> str:
-        """The steps of these response times, in run order, unknown last."""
+    def _steps_seen(self, seen: set[str | None]) -> str:
+        """These steps in run order, unknown last."""
 
-        seen = {self._step_at(when) for when in times}
         names = [name for _start, name in self._steps if name in seen]
         return ", ".join([*dict.fromkeys(names), *(["-"] if None in seen else [])])
 

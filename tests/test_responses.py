@@ -1,4 +1,5 @@
 import json
+import pickle
 from datetime import datetime
 
 import pytest
@@ -624,3 +625,64 @@ def test_held_refusals_over_the_cap_reach_the_summary_once():
         "1 more refused background responses not logged",
         f"Not logged: 403 x1 for {API_URL} (first=-, last=-, steps=-)",
     ]
+
+
+def test_capped_state_does_not_grow_with_the_number_of_refusals():
+    recorder = _stepped(*STEPS)
+    recorder.log(LogDriver(_filled_cap()), Logger())
+
+    def retained_after(count):
+        # Without request IDs, each response is a separate refusal.
+        batch = [_response(API_URL, 403, "XHR") for _ in range(count)]
+        recorder.log(LogDriver(batch), Logger())
+        return len(pickle.dumps(recorder._capped))
+
+    few = retained_after(1)
+    many = retained_after(1000)
+
+    # A counter may take a few more bytes; one value per refusal would take hundreds.
+    assert many - few < 20
+
+
+def test_a_group_with_known_and_unknown_times_keeps_both():
+    lines = _summary(
+        _stepped(*STEPS),
+        [_received("u1", API_URL), *_refusals("a", 22), _received("u2", API_URL)],
+        [*_refusals("b", 2)],
+    )
+
+    assert lines == [
+        "4 more refused background responses not logged",
+        f"Not logged: 403 x4 for {API_URL} "
+        f"(first={_clock_time(2)}, last={_clock_time(22)}, steps=authentication, snapshot, -)",
+    ]
+
+
+# --- unusable performance log ---------------------------------------------------------
+
+
+def _broken_midway():
+    yield _timed_received("a", 3)
+    raise WebDriverException("log lost")
+
+
+@pytest.mark.parametrize(
+    "result", [lambda: None, lambda: 5, _broken_midway], ids=["none", "number", "broken-midway"]
+)
+def test_an_unusable_log_result_is_treated_as_unavailable(result):
+    class BrokenDriver:
+        def get_log(self, _log_type):
+            return result()
+
+    logger = Logger()
+    recorder = _stepped(*STEPS)
+    recorder.log(LogDriver([_timed_sent("held", offset=2), _extra("held")]), logger)
+
+    recorder.drain(BrokenDriver())
+    recorder.log(BrokenDriver(), logger)
+    assert logger.lines == []
+    recorder.finish(BrokenDriver(), logger)
+
+    # What was recorded before is still written; nothing comes from the broken log.
+    assert _suffixes(logger.lines) == [("403", UNKNOWN)]
+    assert recorder.page_served() is None
