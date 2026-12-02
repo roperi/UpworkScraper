@@ -46,6 +46,7 @@ class FakeDriver:
         self.body_text = ""
         self.blocked = False
         self.tiles = 1
+        self.hidden_tiles = 0
 
     def get(self, url):
         self.visited_urls.append(url)
@@ -77,6 +78,8 @@ class FakeDriver:
         if script == auth.BLOCKED_PAGE_JS:
             return self.blocked
         if script == auth.JOB_TILE_COUNT_JS:
+            return self.tiles + self.hidden_tiles
+        if script == auth.RENDERED_TILE_COUNT_JS:
             return self.tiles
         return None
 
@@ -350,6 +353,14 @@ def test_feed_address_without_evidence_is_unconfirmed(monkeypatch):
     assert driver.visited_urls == [BEST_MATCHES_URL]
 
 
+def test_tiles_that_are_not_rendered_do_not_confirm_the_session(monkeypatch):
+    monkeypatch.setattr(auth, "FEED_READY_TIMEOUT", 0)
+    driver = PollingDriver(monkeypatch)
+    driver.hidden_tiles = 2
+
+    assert auth.login(driver, _settings(), lambda _message: None) is False
+
+
 def test_redirect_to_a_login_form_runs_the_login_flow(monkeypatch):
     class Button(FakeElement):
         def click(self):
@@ -462,7 +473,7 @@ def test_tile_check_survives_a_replaced_document(monkeypatch):
         failures = 1
 
         def execute_script(self, script, *args):
-            if script == auth.JOB_TILE_COUNT_JS and self.failures:
+            if script == auth.RENDERED_TILE_COUNT_JS and self.failures:
                 self.failures -= 1
                 raise WebDriverException("execution context destroyed")
             return super().execute_script(script, *args)

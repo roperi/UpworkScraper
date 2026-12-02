@@ -1075,7 +1075,7 @@ class BrowserDriver(LoggedDriver):
     def execute_script(self, script, *_args):
         if script == app_auth.BLOCKED_PAGE_JS:
             return self.blocked
-        if script == app_auth.JOB_TILE_COUNT_JS:
+        if script in (app_auth.JOB_TILE_COUNT_JS, app_auth.RENDERED_TILE_COUNT_JS):
             return self.tiles
         if script == app._JOB_TILES_JS:
             links = [] if self.blocked else ["/jobs/Sample_~0200"]

@@ -100,6 +100,19 @@ if (tiles) return tiles;
 return Array.from(document.querySelectorAll('a[href*="/jobs/"]'))
   .filter(anchor => /_~02\\d+/.test(anchor.getAttribute('href') || '')).length;
 """
+# Readiness needs evidence on the page, not merely in the document: a layout box
+# and no visibility:hidden. Off-screen elements count. Hidden tiles must not
+# mask the link fallback.
+RENDERED_TILE_COUNT_JS = """
+const rendered = el => el.getClientRects().length > 0
+  && getComputedStyle(el).visibility !== 'hidden';
+const tiles = Array.from(document.querySelectorAll('[data-test="job-tile"], .job-tile'))
+  .filter(rendered).length;
+if (tiles) return tiles;
+return Array.from(document.querySelectorAll('a[href*="/jobs/"]'))
+  .filter(anchor => /_~02\\d+/.test(anchor.getAttribute('href') || '') && rendered(anchor))
+  .length;
+"""
 
 
 def job_tile_count(driver) -> int:
@@ -111,7 +124,7 @@ def job_tile_count(driver) -> int:
 
 def _job_tile_rendered(driver) -> bool:
     try:
-        return job_tile_count(driver) > 0
+        return bool(driver.execute_script(RENDERED_TILE_COUNT_JS))
     except InvalidSessionIdException:
         raise
     except WebDriverException:
