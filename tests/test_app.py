@@ -269,91 +269,6 @@ def test_load_job_list_stops_on_cloudflare_block(monkeypatch):
     assert driver.scrolls == 0
 
 
-def test_document_responses_extract_cloudflare_verdicts():
-    class Driver:
-        def get_log(self, _log_type):
-            return [
-                {
-                    "message": json.dumps(
-                        {
-                            "message": {
-                                "method": "Network.responseReceived",
-                                "params": {
-                                    "type": "Document",
-                                    "response": {
-                                        "url": "https://www.upwork.com/nx/s/find-work/best-matches",
-                                        "status": 403,
-                                        "headers": {
-                                            "CF-Ray": "a5296037484ded07-LHR",
-                                            "cf-mitigated": "challenge",
-                                            "Retry-After": "60",
-                                        },
-                                    },
-                                },
-                            }
-                        }
-                    )
-                },
-                {
-                    "message": json.dumps(
-                        {
-                            "message": {
-                                "method": "Network.responseReceived",
-                                "params": {
-                                    "type": "XHR",
-                                    "response": {"url": "https://api", "status": 200},
-                                },
-                            }
-                        }
-                    )
-                },
-                {"message": "not json"},
-            ]
-
-    documents = app._document_responses(Driver())
-
-    assert len(documents) == 1
-    assert documents[0]["status"] == 403
-    assert documents[0]["cf-ray"] == "a5296037484ded07-LHR"
-    assert documents[0]["cf-mitigated"] == "challenge"
-    assert documents[0]["retry-after"] == "60"
-
-
-def test_log_document_responses_reports_status_and_headers():
-    logger = FakeLogger()
-
-    class Driver:
-        def get_log(self, _log_type):
-            return [
-                {
-                    "message": json.dumps(
-                        {
-                            "message": {
-                                "method": "Network.responseReceived",
-                                "params": {
-                                    "type": "Document",
-                                    "response": {
-                                        "url": "https://www.upwork.com/nx/s/find-work/best-matches",
-                                        "status": 403,
-                                        "headers": {"cf-ray": "abc-LHR", "cf-mitigated": "block"},
-                                    },
-                                },
-                            }
-                        }
-                    )
-                }
-            ]
-
-    app._log_document_responses(Driver(), logger)
-
-    message = str(logger.messages[0][1])
-    assert "403" in message
-    assert "cf-ray=abc-LHR" in message
-    assert "cf-mitigated=block" in message
-
-    app._log_document_responses(None, logger)
-
-
 def test_process_jobs_counts_insert_update_failure_and_skipped(monkeypatch):
     conn = sqlite3.connect(":memory:")
     cursor = conn.cursor()
@@ -774,7 +689,9 @@ class RecordingPost:
         ).encode()
 
 
-def _live_run(monkeypatch, tmp_path, new_count, post, argv=(), enabled=True, existing=()):
+def _live_run(
+    monkeypatch, tmp_path, new_count, post, argv=(), enabled=True, existing=(), load=None
+):
     """Run main() through the live path with a fake browser and invented jobs."""
 
     settings = Settings(
@@ -804,7 +721,7 @@ def _live_run(monkeypatch, tmp_path, new_count, post, argv=(), enabled=True, exi
         app, "launch_driver", lambda s: (driver, BrowserSpec(Path("/usr/bin/chrome"), "1"))
     )
     monkeypatch.setattr(app, "login", lambda *a: None)
-    monkeypatch.setattr(app, "_load_job_list", lambda *a: None)
+    monkeypatch.setattr(app, "_load_job_list", load or (lambda *a: None))
     monkeypatch.setattr(app, "_save_snapshot", lambda *a: {})
     monkeypatch.setattr(app, "_posts_and_urls", lambda *a: (ids, [f"/jobs/{i}/" for i in ids]))
     monkeypatch.setattr(
@@ -822,7 +739,6 @@ def _live_run(monkeypatch, tmp_path, new_count, post, argv=(), enabled=True, exi
     )
     real = app.format_description
     monkeypatch.setattr(app, "format_description", lambda *a, **kw: real(*a, post=post, **kw))
-    monkeypatch.setattr(app, "_document_responses", lambda d: [])
     assert app.main(list(argv)) is True
     return sqlite3.connect(tmp_path / "jobs.db")
 
@@ -992,3 +908,27 @@ def test_repair_from_snapshot_never_formats_even_when_enabled(monkeypatch, tmp_p
     formatted = conn.execute("SELECT job_description_formatted FROM jobs").fetchall()
     conn.close()
     assert formatted == [(None,)]
+
+
+def test_background_refusal_during_a_successful_scrape_is_logged(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    message = {
+        "method": "Network.responseReceived",
+        "params": {
+            "type": "XHR",
+            "response": {"url": "https://www.upwork.com/api/example?q=1", "status": 429},
+        },
+    }
+    pending = []
+    monkeypatch.setattr(
+        FakeDriver, "get_log", lambda self, _type: [pending.pop()] if pending else []
+    )
+    monkeypatch.setattr(app, "_format_new_jobs", lambda *a: None)
+
+    def load_job_list(*_args):
+        pending.append({"message": json.dumps({"message": message})})
+
+    _live_run(monkeypatch, tmp_path, 1, None, load=load_job_list)
+
+    assert "Refused background response 429 for https://www.upwork.com/api/example (" in caplog.text
+    assert "q=1" not in caplog.text

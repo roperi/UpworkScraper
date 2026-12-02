@@ -26,14 +26,13 @@ from .config import ConfigurationError, load_settings, validate_proxy_server
 from .database import connect_to_db, create_db, resolve_database_path
 from .formatting import format_description
 from .job_helpers import parse_job_details
+from .responses import ResponseRecorder
 
 SCROLL_STEPS = 12
 SCROLL_PAUSE_SECONDS = 0.5
 FEED_READY_TIMEOUT = 45
 JOB_COUNT_STABLE_POLLS = 3
 JOB_COUNT_STABLE_TIMEOUT = 30
-DOCUMENT_HEADERS = ("cf-ray", "cf-mitigated", "server", "retry-after", "location")
-DOCUMENT_LOG_LIMIT = 4
 MAX_FORMAT_CALLS = 50
 SNAPSHOT_DIR = Path(__file__).resolve().parents[1] / "log" / "snapshots"
 
@@ -97,55 +96,6 @@ def _enable_response_logging(driver) -> None:
         driver.execute_cdp_cmd("Network.enable", {})
     except WebDriverException:
         pass
-
-
-def _document_responses(driver) -> list[dict]:
-    """Return the document responses recorded since the last call."""
-
-    try:
-        entries = driver.get_log("performance")
-    except WebDriverException:
-        return []
-
-    documents = []
-    for entry in entries:
-        try:
-            message = json.loads(entry["message"])["message"]
-        except (KeyError, TypeError, ValueError):
-            continue
-        if message.get("method") != "Network.responseReceived":
-            continue
-        params = message.get("params") or {}
-        if params.get("type") != "Document":
-            continue
-        response = params.get("response") or {}
-        headers = {key.lower(): value for key, value in (response.get("headers") or {}).items()}
-        document = {
-            "url": response.get("url", ""),
-            "status": response.get("status"),
-        }
-        for header in DOCUMENT_HEADERS:
-            document[header] = headers.get(header)
-        documents.append(document)
-    return documents
-
-
-def _log_document_responses(driver, logger: logging.Logger) -> None:
-    """Log the HTTP outcome of each Upwork document load.
-
-    Cloudflare reports its verdict in the response, so these lines say whether
-    a run was refused, challenged, or served, without guessing from page text.
-    """
-
-    if driver is None:
-        return
-    for document in _document_responses(driver)[-DOCUMENT_LOG_LIMIT:]:
-        details = ", ".join(
-            f"{header}={document.get(header) or '-'}"
-            for header in DOCUMENT_HEADERS
-            if header in {"cf-ray", "cf-mitigated", "retry-after"}
-        )
-        logger.info("Response %s for %s (%s)", document["status"], document["url"], details)
 
 
 def _formatting_status(settings, no_format: bool) -> str:
@@ -742,24 +692,26 @@ def main(argv: list[str] | None = None) -> bool:
 
     if args.validate_login:
         driver = None
+        recorder = ResponseRecorder()
         try:
             driver, browser = launch_driver(settings)
             logger.info("Using %s (%s)", browser.executable, browser.version)
             _enable_response_logging(driver)
             logger.info("Validating Upwork login")
             login(driver, settings, lambda message: logger.warning(message))
-            _log_document_responses(driver, logger)
+            recorder.log(driver, logger)
             logger.info("Upwork login validation succeeded")
             return True
         except UpworkBlockedError as exc:
-            _log_document_responses(driver, logger)
+            recorder.log(driver, logger)
             logger.error("%s", exc)
             return False
         except Exception:
-            _log_document_responses(driver, logger)
+            recorder.log(driver, logger)
             logger.exception("Login validation failed")
             return False
         finally:
+            recorder.finish(driver, logger)
             if driver is not None:
                 try:
                     driver.quit()
@@ -797,6 +749,7 @@ def main(argv: list[str] | None = None) -> bool:
 
     conn, cursor = connect_to_db(settings.database_path)
     driver = None
+    recorder = ResponseRecorder()
     try:
         create_db(conn, cursor)
         driver, browser = launch_driver(settings)
@@ -805,9 +758,10 @@ def main(argv: list[str] | None = None) -> bool:
         logger.info("Checking Upwork authentication")
         login(driver, settings, lambda message: logger.warning(message))
         logger.info("Upwork authentication ready")
-        _log_document_responses(driver, logger)
+        recorder.log(driver, logger)
 
         _load_job_list(driver, logger)
+        recorder.log(driver, logger)
 
         snapshot = _save_snapshot(driver, logger, "after job list load")
         job_posts, job_urls = _posts_and_urls(snapshot, settings.first_name)
@@ -836,14 +790,15 @@ def main(argv: list[str] | None = None) -> bool:
         )
         return True
     except UpworkBlockedError as exc:
-        _log_document_responses(driver, logger)
+        recorder.log(driver, logger)
         logger.error("%s", exc)
         return False
     except Exception:
-        _log_document_responses(driver, logger)
+        recorder.log(driver, logger)
         logger.exception("Scraping failed")
         return False
     finally:
+        recorder.finish(driver, logger)
         if driver is not None:
             try:
                 driver.quit()
