@@ -554,7 +554,16 @@ def _process_jobs(
     return counts
 
 
-def _format_new_jobs(job_ids: list[str], cursor, settings, logger) -> None:
+def _close_browser(driver, logger: logging.Logger) -> None:
+    if driver is None:
+        return
+    try:
+        driver.quit()
+    except Exception:
+        logger.warning("Browser was already closed")
+
+
+def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None:
     """Store a model-formatted description for jobs inserted in this run.
 
     Best effort: a failure leaves the column NULL and never affects the scrape.
@@ -589,8 +598,10 @@ def _format_new_jobs(job_ids: list[str], cursor, settings, logger) -> None:
                 "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
                 (result, job_id),
             )
+            conn.commit()
             formatted += 1
         except Exception as exc:
+            conn.rollback()
             logger.warning("Formatting job failed: %s", type(exc).__name__)
     if skipped:
         logger.info(
@@ -718,11 +729,7 @@ def main(argv: list[str] | None = None) -> bool:
             return False
         finally:
             recorder.finish(driver, logger)
-            if driver is not None:
-                try:
-                    driver.quit()
-                except Exception:
-                    logger.warning("Browser was already closed")
+            _close_browser(driver, logger)
 
     if args.repair_from_snapshot:
         return _repair_main(args.repair_from_snapshot, settings, logger)
@@ -774,6 +781,10 @@ def main(argv: list[str] | None = None) -> bool:
 
         ensure_not_blocked(driver)
         snapshot = _save_snapshot(driver, logger, "after job list load")
+        # Everything else works from the snapshot, so the browser is no longer needed.
+        recorder.finish(driver, logger)
+        _close_browser(driver, logger)
+        driver = None
         job_posts, job_urls = _posts_and_urls(snapshot, settings.first_name)
         logger.info("Parsed %d job posts and found %d job links", len(job_posts), len(job_urls))
         if not job_urls:
@@ -785,9 +796,10 @@ def main(argv: list[str] | None = None) -> bool:
             )
         new_job_ids: list[str] = []
         counts = _process_jobs(job_posts, job_urls, cursor, logger, new_job_ids)
-        if settings.formatting_enabled and not args.no_format and new_job_ids:
-            _format_new_jobs(new_job_ids, cursor, settings, logger)
+        # Save the scraped jobs before the slow, optional formatting step.
         conn.commit()
+        if settings.formatting_enabled and not args.no_format and new_job_ids:
+            _format_new_jobs(new_job_ids, conn, cursor, settings, logger)
         logger.info(
             "Scraping completed: %d job posts processed (%d inserted, %d updated, "
             "%d unchanged, %d failed, %d skipped); database commit succeeded",
@@ -809,11 +821,7 @@ def main(argv: list[str] | None = None) -> bool:
         return False
     finally:
         recorder.finish(driver, logger)
-        if driver is not None:
-            try:
-                driver.quit()
-            except Exception:
-                logger.warning("Browser was already closed")
+        _close_browser(driver, logger)
         cursor.close()
         conn.close()
 

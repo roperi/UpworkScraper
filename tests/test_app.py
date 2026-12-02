@@ -1195,3 +1195,78 @@ def test_a_bare_redirect_before_the_block_counts_as_answered(monkeypatch, tmp_pa
 
     assert SERVED_THEN_REFUSED in caplog.text
     assert "served a page" not in caplog.text
+
+
+# --- early browser close and commit-first --------------------------------------------
+
+
+def test_jobs_are_committed_before_the_first_formatting_call(monkeypatch, tmp_path):
+    seen = []
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            other = sqlite3.connect(tmp_path / "jobs.db")
+            seen.append(other.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
+            other.close()
+            return super().__call__(*args)
+
+    _live_run(monkeypatch, tmp_path, 3, Post())
+
+    assert seen == [3, 3, 3]
+
+
+def test_browser_is_finished_and_closed_before_database_work(monkeypatch, tmp_path):
+    events = []
+    real_finish = app.ResponseRecorder.finish
+    real_process = app._process_jobs
+
+    def finish(recorder, driver, logger):
+        if driver is not None:
+            events.append("recorder finished")
+        real_finish(recorder, driver, logger)
+
+    def process(*args, **kwargs):
+        events.append("database")
+        return real_process(*args, **kwargs)
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            events.append("model call")
+            return super().__call__(*args)
+
+    monkeypatch.setattr(app.ResponseRecorder, "finish", finish)
+    monkeypatch.setattr(app, "_process_jobs", process)
+    monkeypatch.setattr(FakeDriver, "quit", lambda self: events.append("quit"))
+
+    _live_run(monkeypatch, tmp_path, 1, Post())
+
+    assert events == ["recorder finished", "quit", "database", "model call"]
+
+
+@pytest.mark.parametrize("quit_fails", [False, True])
+def test_a_failure_after_the_snapshot_does_not_quit_twice(
+    monkeypatch, tmp_path, caplog, quit_fails
+):
+    quits = []
+
+    def quit_browser(self):
+        quits.append(True)
+        if quit_fails:
+            raise RuntimeError("gone")
+
+    quits_before_database = []
+
+    def broken(*_args, **_kwargs):
+        quits_before_database.append(len(quits))
+        raise sqlite3.OperationalError("invented failure")
+
+    monkeypatch.setattr(BrowserDriver, "quit", quit_browser)
+    monkeypatch.setattr(app, "_process_jobs", broken)
+    monkeypatch.setattr(app_auth, "FEED_READY_TIMEOUT", 0)
+
+    assert _run_with_driver(monkeypatch, tmp_path, BrowserDriver()) is False
+
+    assert quits_before_database == [1]
+    assert quits == [True]
+    assert ("Browser was already closed" in caplog.text) is quit_fails
+    assert "Scraping failed" in caplog.text
