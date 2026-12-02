@@ -1,4 +1,5 @@
-from selenium.common.exceptions import TimeoutException
+import pytest
+from selenium.common.exceptions import TimeoutException, WebDriverException
 
 from upwork_scraper import auth
 from upwork_scraper.auth import (
@@ -44,6 +45,7 @@ class FakeDriver:
         self.tokens = []
         self.body_text = ""
         self.blocked = False
+        self.tiles = 1
 
     def get(self, url):
         self.visited_urls.append(url)
@@ -74,6 +76,8 @@ class FakeDriver:
             return self.challenge
         if script == auth.BLOCKED_PAGE_JS:
             return self.blocked
+        if script == auth.JOB_TILE_COUNT_JS:
+            return self.tiles
         return None
 
 
@@ -203,7 +207,12 @@ def test_login_opens_best_matches_directly_for_a_signed_in_profile(monkeypatch):
 
 def test_login_falls_back_to_the_login_page_when_the_feed_is_unavailable(monkeypatch):
     monkeypatch.setattr(auth.time, "sleep", lambda _seconds: None)
-    driver = FakeDriver("about:blank")
+
+    class UnreachableFeedDriver(FakeDriver):
+        def get(self, url):
+            self.visited_urls.append(url)
+
+    driver = UnreachableFeedDriver("about:blank")
     settings = Settings(
         username="user@example.com",
         password="secret",
@@ -249,7 +258,8 @@ def test_login_fails_fast_when_cloudflare_blocks_the_login_page():
     try:
         auth.login(driver, settings, lambda _message: None)
     except auth.UpworkBlockedError as exc:
-        assert exc.url == BEST_MATCHES_URL
+        assert exc.url == LOGIN_URL
+        assert driver.visited_urls == []
     else:
         raise AssertionError("expected UpworkBlockedError while Cloudflare blocks the network")
 
@@ -268,3 +278,140 @@ def test_go_to_best_matches_fails_fast_when_cloudflare_blocks():
         pass
     else:
         raise AssertionError("expected UpworkBlockedError from the block page")
+
+
+LOGIN_REDIRECT_URL = f"{LOGIN_URL}?redir=%2Fnx%2Ffind-work%2Fbest-matches"
+
+
+def test_no_navigation_after_the_login_redirect_is_refused(monkeypatch):
+    """The feed address redirects to a refused login load before any tile renders."""
+
+    class RedirectingDriver(FakeDriver):
+        redirected = False
+
+        def find_elements(self, by, selector):
+            elements = super().find_elements(by, selector)
+            if selector == "login_password" and not self.redirected:
+                # The page leaves just after the address-based session check.
+                self.redirected = True
+                self.current_url = LOGIN_REDIRECT_URL
+            return elements
+
+    driver = RedirectingDriver("about:blank")
+    settings = Settings(username="user@example.com", password="secret", first_name="FirstName")
+
+    def block_page_arrives(_seconds):
+        driver.blocked = driver.redirected
+
+    monkeypatch.setattr(auth.time, "sleep", block_page_arrives)
+    refused = False
+
+    try:
+        auth.login(driver, settings, lambda _message: None)
+    except auth.UpworkBlockedError:
+        refused = True
+
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+    assert refused
+
+
+class PollingDriver(FakeDriver):
+    """Apply one scripted page change on each wait between polls."""
+
+    def __init__(self, monkeypatch, *changes, url="about:blank"):
+        super().__init__(url)
+        self.tiles = 0
+        self.changes = list(changes)
+        monkeypatch.setattr(auth.time, "sleep", self.advance)
+
+    def advance(self, _seconds):
+        if self.changes:
+            for name, value in self.changes.pop(0).items():
+                setattr(self, name, value)
+
+
+def _settings(**kwargs):
+    return Settings(username="user@example.com", password=None, first_name="FirstName", **kwargs)
+
+
+def test_login_is_confirmed_once_a_job_tile_renders(monkeypatch):
+    driver = PollingDriver(monkeypatch, {}, {"tiles": 3})
+
+    assert auth.login(driver, _settings(), lambda _message: None) is True
+    assert driver.changes == []
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
+def test_feed_address_without_evidence_is_unconfirmed(monkeypatch):
+    monkeypatch.setattr(auth, "FEED_READY_TIMEOUT", 0)
+    driver = PollingDriver(monkeypatch)
+
+    assert auth.login(driver, _settings(), lambda _message: None) is False
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
+def test_redirect_to_a_login_form_runs_the_login_flow(monkeypatch):
+    class Button(FakeElement):
+        def click(self):
+            driver.current_url, driver.fields, driver.tiles = BEST_MATCHES_URL, {}, 1
+
+    class UsernameField(FakeElement):
+        typed = ""
+
+        def clear(self):
+            pass
+
+        def send_keys(self, keys):
+            self.typed += keys
+
+    username = UsernameField()
+    driver = PollingDriver(
+        monkeypatch,
+        {"current_url": LOGIN_REDIRECT_URL},
+        {},
+        {"fields": {"username_username": username, "username_password_continue": Button()}},
+    )
+
+    assert auth.login(driver, _settings(), lambda _message: None) is True
+    assert username.typed == "user@example.com"
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
+def test_redirect_without_form_or_block_times_out_without_navigating(monkeypatch):
+    monkeypatch.setattr(auth, "FEED_READY_TIMEOUT", 0.01)
+    driver = PollingDriver(monkeypatch, {"current_url": LOGIN_REDIRECT_URL})
+
+    with pytest.raises(TimeoutException, match="login form"):
+        auth.login(driver, _settings(), lambda _message: None)
+
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
+def test_no_login_page_fallback_from_the_login_path(monkeypatch):
+    class RedirectingDriver(FakeDriver):
+        def get(self, url):
+            self.visited_urls.append(url)
+            self.current_url = LOGIN_REDIRECT_URL
+
+    driver = RedirectingDriver("about:blank")
+
+    with pytest.raises(TimeoutException):
+        auth.login(driver, _settings(verification_timeout=0), lambda _message: None)
+
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
+def test_tile_check_survives_a_replaced_document(monkeypatch):
+    class ReplacedDocumentDriver(PollingDriver):
+        failures = 1
+
+        def execute_script(self, script, *args):
+            if script == auth.JOB_TILE_COUNT_JS and self.failures:
+                self.failures -= 1
+                raise WebDriverException("execution context destroyed")
+            return super().execute_script(script, *args)
+
+    driver = ReplacedDocumentDriver(monkeypatch, {"tiles": 1})
+    driver.tiles = 1
+
+    assert auth.login(driver, _settings(), lambda _message: None) is True

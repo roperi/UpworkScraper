@@ -21,6 +21,7 @@ from .config import Settings
 LOGIN_URL = "https://www.upwork.com/ab/account-security/login"
 BEST_MATCHES_URL = "https://www.upwork.com/nx/find-work/best-matches"
 PASSWORD_STEP_TIMEOUT = 30
+FEED_READY_TIMEOUT = 45
 
 # Upwork's current login form uses ``#username_username``; older sessions and
 # A/B variants still expose ``#login_username``.
@@ -91,6 +92,31 @@ class UpworkBlockedError(RuntimeError):
     def __init__(self, url: str):
         super().__init__(blocked_message(url, None))
         self.url = url
+
+
+JOB_TILE_COUNT_JS = """
+const tiles = document.querySelectorAll('[data-test="job-tile"], .job-tile').length;
+if (tiles) return tiles;
+return Array.from(document.querySelectorAll('a[href*="/jobs/"]'))
+  .filter(anchor => /_~02\\d+/.test(anchor.getAttribute('href') || '')).length;
+"""
+
+
+def job_tile_count(driver) -> int:
+    """Count rendered feed entries without parsing their contents."""
+
+    count = driver.execute_script(JOB_TILE_COUNT_JS)
+    return count if isinstance(count, int) else 0
+
+
+def _job_tile_rendered(driver) -> bool:
+    try:
+        return job_tile_count(driver) > 0
+    except InvalidSessionIdException:
+        raise
+    except WebDriverException:
+        # A navigation can destroy the execution context mid-check.
+        return False
 
 
 def _blocked_page(driver) -> bool:
@@ -293,6 +319,10 @@ def _click_submit(driver, field, button_ids, timeout: int, logger) -> None:
         field.send_keys(Keys.ENTER)
 
 
+def _on_login_path(driver) -> bool:
+    return "/account-security/login" in urlsplit(driver.current_url).path
+
+
 def _authenticated(driver) -> bool:
     try:
         if _blocked_page(driver):
@@ -320,11 +350,45 @@ def _at_best_matches(driver) -> bool:
 
 
 def _go_to_best_matches(driver) -> None:
-    if not _at_best_matches(driver):
-        driver.get(BEST_MATCHES_URL)
     # A 403 block page is served at the requested URL, so the address alone
     # cannot tell a loaded feed from a refusal.
     ensure_not_blocked(driver)
+    # A redirect to the login path is left to the login flow: requesting the
+    # feed from there would send one more request, possibly after a refusal.
+    if _at_best_matches(driver) or _on_login_path(driver):
+        return
+    driver.get(BEST_MATCHES_URL)
+    ensure_not_blocked(driver)
+
+
+def _open_best_matches(driver):
+    """Open Best Matches and wait for evidence of what it actually shows.
+
+    The address alone proves nothing, because the page can still leave for the
+    login path. Returns ``True`` once a job tile renders, the username field if
+    a login form appears instead, and ``False`` if the feed address shows
+    neither in time.
+    """
+
+    _go_to_best_matches(driver)
+    deadline = time.monotonic() + FEED_READY_TIMEOUT
+    while True:
+        ensure_not_blocked(driver)
+        field = _visible_element(driver, USERNAME_FIELD_IDS)
+        if field is not None:
+            return field
+        on_login_path = _on_login_path(driver)
+        if not on_login_path and _at_best_matches(driver) and _job_tile_rendered(driver):
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    if on_login_path:
+        raise TimeoutException(
+            "Upwork did not display the login form within "
+            f"{FEED_READY_TIMEOUT} seconds; current URL: {driver.current_url}"
+        )
+    return False
 
 
 def _visible_element_by_id(driver, element_id: str):
@@ -355,28 +419,38 @@ def _login_warning(text: str) -> str | None:
     return next((marker for marker in markers if marker in text), None)
 
 
-def login(driver, settings: Settings, logger: Callable[[str], None]) -> None:
+def login(driver, settings: Settings, logger: Callable[[str], None]) -> bool:
+    """Authenticate and open Best Matches.
+
+    Returns ``True`` once a job tile confirms the session and ``False`` when the
+    feed address showed no evidence either way.
+    """
+
     if _authenticated(driver):
-        _go_to_best_matches(driver)
-        return
+        login_step = _open_best_matches(driver)
+    else:
+        # Open the target page directly. A persistent profile is normally still
+        # signed in, and routing through the login page makes the browser follow
+        # a redirect and then start a second top-level navigation within a
+        # second, which Cloudflare scores as automation. An expired session
+        # simply redirects here to the login form, where the flow below continues.
+        ensure_not_blocked(driver)
+        driver.get(BEST_MATCHES_URL)
+        ensure_not_blocked(driver)
+        try:
+            login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
+        except TimeoutException:
+            ensure_not_blocked(driver)
+            if _at_best_matches(driver) or _on_login_path(driver):
+                raise
+            # Neither the feed nor the login page came back; retry on the latter.
+            driver.get(LOGIN_URL)
+            login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
+        if login_step is True:
+            login_step = _open_best_matches(driver)
 
-    # Open the target page directly. A persistent profile is normally still
-    # signed in, and routing through the login page makes the browser follow a
-    # redirect and then start a second top-level navigation within a second,
-    # which Cloudflare scores as automation. An expired session simply
-    # redirects here to the login form, where the flow below continues.
-    driver.get(BEST_MATCHES_URL)
-    ensure_not_blocked(driver)
-    try:
-        login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
-    except TimeoutException:
-        # Neither the feed nor a login form came back; retry on the login page.
-        driver.get(LOGIN_URL)
-        login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
-
-    if login_step is True:
-        _go_to_best_matches(driver)
-        return
+    if isinstance(login_step, bool):
+        return login_step
 
     _dismiss_cookie_consent(driver)
 
@@ -432,8 +506,10 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> None:
     while time.monotonic() < deadline:
         ensure_not_blocked(driver)
         if _authenticated(driver):
-            _go_to_best_matches(driver)
-            return
+            result = _open_best_matches(driver)
+            if isinstance(result, bool):
+                return result
+            # The feed turned back into a login form; keep waiting on it.
         if not challenge_reported and _cloudflare_challenge(driver):
             logger("Cloudflare is verifying the browser; waiting for it to finish")
             challenge_reported = True

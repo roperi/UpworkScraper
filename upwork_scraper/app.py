@@ -20,7 +20,14 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from .auth import UpworkBlockedError, blocked_message, ensure_not_blocked, login
+from .auth import (
+    FEED_READY_TIMEOUT,
+    UpworkBlockedError,
+    blocked_message,
+    ensure_not_blocked,
+    job_tile_count,
+    login,
+)
 from .browser import discover_browser, launch_driver
 from .config import ConfigurationError, load_settings, validate_proxy_server
 from .database import connect_to_db, create_db, resolve_database_path
@@ -30,7 +37,6 @@ from .responses import ResponseRecorder
 
 SCROLL_STEPS = 12
 SCROLL_PAUSE_SECONDS = 0.5
-FEED_READY_TIMEOUT = 45
 JOB_COUNT_STABLE_POLLS = 3
 JOB_COUNT_STABLE_TIMEOUT = 30
 MAX_FORMAT_CALLS = 50
@@ -254,20 +260,6 @@ def _scroll_offset(driver, container) -> int:
     return driver.execute_script("return Math.round(arguments[0].scrollTop);", container)
 
 
-def _job_tile_count(driver) -> int:
-    """Count rendered feed entries without parsing their contents."""
-
-    count = driver.execute_script(
-        """
-        const tiles = document.querySelectorAll('[data-test="job-tile"], .job-tile').length;
-        if (tiles) return tiles;
-        return Array.from(document.querySelectorAll('a[href*="/jobs/"]'))
-          .filter(anchor => /_~02\\d+/.test(anchor.getAttribute('href') || '')).length;
-        """
-    )
-    return count if isinstance(count, int) else 0
-
-
 def _wait_for_feed(driver, logger: logging.Logger) -> None:
     """Wait for the feed to render before sending any input.
 
@@ -279,7 +271,7 @@ def _wait_for_feed(driver, logger: logging.Logger) -> None:
     deadline = time.monotonic() + FEED_READY_TIMEOUT
     while time.monotonic() < deadline:
         ensure_not_blocked(driver)
-        if _job_tile_count(driver):
+        if job_tile_count(driver):
             return
         time.sleep(0.5)
     logger.warning("No job tiles rendered after %d seconds; scrolling anyway", FEED_READY_TIMEOUT)
