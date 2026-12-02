@@ -1,3 +1,4 @@
+import functools
 import json
 import logging
 import os
@@ -1471,3 +1472,141 @@ def test_summary_reports_token_detail_and_elapsed_time(monkeypatch, tmp_path, ca
     assert re.search(
         r"20 tokens \(prompt 14, completion 6, reasoning 2\), \d+\.\d s elapsed", caplog.text
     )
+
+
+# --- step marks and drains ------------------------------------------------------------
+
+
+def _trace_recorder(monkeypatch):
+    """Record the order of step marks, drains and the work done in each step."""
+
+    events = []
+    real_step = app.ResponseRecorder.step
+    real_drain = app.ResponseRecorder.drain
+
+    def step(recorder, name):
+        events.append(f"step {name}")
+        real_step(recorder, name)
+
+    def drain(recorder, driver):
+        if driver is not None:
+            events.append("drain")
+        real_drain(recorder, driver)
+
+    monkeypatch.setattr(app.ResponseRecorder, "step", step)
+    monkeypatch.setattr(app.ResponseRecorder, "drain", drain)
+
+    def work(name, result=None, error=None):
+        def run(*_args):
+            events.append(name)
+            if error:
+                raise error
+            return result
+
+        return run
+
+    return events, work
+
+
+def test_each_step_is_marked_before_its_work_and_drained_after_it(monkeypatch, tmp_path):
+    events, work = _trace_recorder(monkeypatch)
+    monkeypatch.setattr(app, "_save_snapshot", work("save", {"links": ["/jobs/Sample_~0200"]}))
+    monkeypatch.setattr(app, "_process_jobs", work("database", app.ScrapeCounts()))
+
+    result = _run_with_driver(
+        monkeypatch,
+        tmp_path,
+        BrowserDriver(),
+        login=work("login", True),
+        load=work("load"),
+    )
+
+    assert result is True
+    assert events == [
+        "step authentication",
+        "login",
+        "drain",
+        "step scrolling",
+        "load",
+        "drain",
+        "step snapshot",
+        "save",
+        "drain",
+        "database",
+    ]
+
+
+@pytest.mark.parametrize("error", [RuntimeError("boom"), app_auth.UpworkBlockedError(FEED_URL)])
+@pytest.mark.parametrize(
+    "failing, steps", [("login", ["authentication"]), ("load", ["authentication", "scrolling"])]
+)
+def test_a_failing_step_is_still_drained(monkeypatch, tmp_path, error, failing, steps):
+    events, work = _trace_recorder(monkeypatch)
+    fakes = {
+        name: work(name, True, error if name == failing else None) for name in ("login", "load")
+    }
+
+    assert _run_with_driver(monkeypatch, tmp_path, BrowserDriver(), **fakes) is False
+
+    assert [e for e in events if e.startswith("step ")] == [f"step {name}" for name in steps]
+    # One drain for the error report and one when the run finishes.
+    assert events[events.index(failing) + 1 :] == ["drain", "drain"]
+
+
+@pytest.mark.parametrize("fails", [False, True])
+def test_login_validation_is_marked_as_authentication(monkeypatch, tmp_path, fails):
+    events, work = _trace_recorder(monkeypatch)
+    login = work("login", True, RuntimeError("boom") if fails else None)
+
+    result = _run_with_driver(
+        monkeypatch, tmp_path, BrowserDriver(), ("--validate-login",), login=login
+    )
+
+    assert result is not fails
+    assert events == ["step authentication", "login", "drain", "drain"]
+
+
+def test_a_run_logs_refusals_with_their_step_and_keeps_held_ones_on_error(
+    monkeypatch, tmp_path, caplog
+):
+    caplog.set_level(logging.INFO)
+    wall = 1_000_000_000.0
+    now = [wall]
+    monkeypatch.setattr(
+        app, "ResponseRecorder", functools.partial(app.ResponseRecorder, clock=lambda: now[0])
+    )
+    driver = LoggedDriver()
+
+    def entry(method, **params):
+        driver.pending.append(
+            {"message": json.dumps({"message": {"method": method, "params": params}})}
+        )
+
+    def refused(request_id, offset):
+        url = f"https://www.upwork.com/api/{request_id}"
+        entry(
+            "Network.requestWillBeSent",
+            requestId=request_id,
+            type="Fetch",
+            request={"url": url},
+            wallTime=wall + offset,
+            timestamp=offset,
+        )
+        entry("Network.responseReceivedExtraInfo", requestId=request_id, statusCode=403)
+
+    def login(*_args):
+        now[0] = wall + 10
+        return True
+
+    def load(*_args):
+        refused("timed", 11)
+        entry("Network.loadingFailed", requestId="timed", timestamp=12)
+        refused("held", 13)
+        raise RuntimeError("boom")
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, login=login, load=load) is False
+
+    lines = [r.getMessage() for r in caplog.records if "Refused background" in r.getMessage()]
+    assert len(lines) == 2
+    assert "/api/timed " in lines[0] and lines[0].endswith("step=scrolling)")
+    assert "/api/held " in lines[1] and lines[1].endswith("time=-, step=-)")
