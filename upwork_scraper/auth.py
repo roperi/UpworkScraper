@@ -21,6 +21,7 @@ from .config import Settings
 LOGIN_URL = "https://www.upwork.com/ab/account-security/login"
 BEST_MATCHES_URL = "https://www.upwork.com/nx/find-work/best-matches"
 PASSWORD_STEP_TIMEOUT = 30
+FEED_READY_TIMEOUT = 45
 
 # Upwork's current login form uses ``#username_username``; older sessions and
 # A/B variants still expose ``#login_username``.
@@ -51,25 +52,91 @@ return text.includes('you have been blocked')
   || text.includes('unable to access upwork.com')
   || text.includes('why have i been blocked');
 """
-BLOCKED_MESSAGE = (
-    "Cloudflare refused to pass {url} through to Upwork and returned its "
-    '"You have been blocked" page. The request never reached Upwork, so this is bot '
+_BLOCK_PAGE = 'its "You have been blocked" page'
+_RETRY_ADVICE = (
+    "Do not retry immediately: each attempt extends the block. Wait several minutes, then run once."
+)
+FIRST_LOAD_BLOCKED_MESSAGE = (
+    "Cloudflare refused the first load: it would not pass {url} through to Upwork and "
+    f"returned {_BLOCK_PAGE}. The request never reached Upwork, so this is bot "
     "scoring rejecting this automated browser session, not a login or page problem. "
-    "Do not retry immediately: each attempt extends the block. Wait several minutes, "
-    "then run once. If Upwork loads normally in your own Chrome on this machine, the "
+    f"{_RETRY_ADVICE} If Upwork loads normally in your own Chrome on this machine, the "
     "network is fine and only the automation session is being penalised."
 )
+LATER_LOAD_BLOCKED_MESSAGE = (
+    "Upwork answered an earlier page request, then a later load was refused: Cloudflare "
+    f"returned {_BLOCK_PAGE} at {{url}}. The cause is not known; the response lines in this log "
+    f"show what was refused. {_RETRY_ADVICE}"
+)
+UNKNOWN_LOAD_BLOCKED_MESSAGE = (
+    f"Cloudflare returned {_BLOCK_PAGE} at {{url}}. It is not known whether an earlier "
+    f"request reached Upwork. {_RETRY_ADVICE}"
+)
+
+
+def blocked_message(url: str, page_served: bool | None) -> str:
+    """Describe a refusal according to ``ResponseRecorder.page_served()``."""
+
+    if page_served is None:
+        template = UNKNOWN_LOAD_BLOCKED_MESSAGE
+    elif page_served:
+        template = LATER_LOAD_BLOCKED_MESSAGE
+    else:
+        template = FIRST_LOAD_BLOCKED_MESSAGE
+    return template.format(url=url)
 
 
 class UpworkBlockedError(RuntimeError):
     """Raised when Cloudflare refuses to serve Upwork to the automated browser."""
 
+    def __init__(self, url: str):
+        super().__init__(blocked_message(url, None))
+        self.url = url
+
+
+JOB_TILE_COUNT_JS = """
+const tiles = document.querySelectorAll('[data-test="job-tile"], .job-tile').length;
+if (tiles) return tiles;
+return Array.from(document.querySelectorAll('a[href*="/jobs/"]'))
+  .filter(anchor => /_~02\\d+/.test(anchor.getAttribute('href') || '')).length;
+"""
+# Readiness needs evidence on the page, not merely in the document: a layout box
+# and no visibility:hidden. Off-screen elements count. Hidden tiles must not
+# mask the link fallback.
+RENDERED_TILE_COUNT_JS = """
+const rendered = el => el.getClientRects().length > 0
+  && getComputedStyle(el).visibility !== 'hidden';
+const tiles = Array.from(document.querySelectorAll('[data-test="job-tile"], .job-tile'))
+  .filter(rendered).length;
+if (tiles) return tiles;
+return Array.from(document.querySelectorAll('a[href*="/jobs/"]'))
+  .filter(anchor => /_~02\\d+/.test(anchor.getAttribute('href') || '') && rendered(anchor))
+  .length;
+"""
+
+
+def job_tile_count(driver) -> int:
+    """Count rendered feed entries without parsing their contents."""
+
+    count = driver.execute_script(JOB_TILE_COUNT_JS)
+    return count if isinstance(count, int) else 0
+
+
+def _job_tile_rendered(driver) -> bool:
+    try:
+        return bool(driver.execute_script(RENDERED_TILE_COUNT_JS))
+    except InvalidSessionIdException:
+        raise
+    except WebDriverException:
+        # A navigation can destroy the execution context mid-check.
+        return False
+
 
 def _blocked_page(driver) -> bool:
     """Report whether Upwork served Cloudflare's hard block page.
 
-    Unlike an interstitial challenge, this page cannot clear itself: the request
-    never reached Upwork, so no widget, cookie, or reload will recover it.
+    Unlike an interstitial challenge, this page cannot clear itself: no widget,
+    cookie, or reload will recover it.
     """
 
     try:
@@ -89,7 +156,7 @@ def ensure_not_blocked(driver) -> None:
             url = driver.current_url
         except WebDriverException:
             url = BEST_MATCHES_URL
-        raise UpworkBlockedError(BLOCKED_MESSAGE.format(url=url))
+        raise UpworkBlockedError(url)
 
 
 def _visible_button(driver, button_ids=()):
@@ -168,6 +235,7 @@ def _wait_for_submit(driver, button_ids, timeout: int, logger):
     deadline = time.monotonic() + timeout
     challenge_reported = False
     while time.monotonic() < deadline:
+        ensure_not_blocked(driver)
         button = _submit_ready(driver, button_ids)
         if button is not None:
             return button
@@ -250,8 +318,12 @@ def _retry_on_invalid_state(driver, element_ids, use_element, attempts: int = 4)
         else:
             try:
                 return use_element(element)
+            except UpworkBlockedError:
+                raise
             except Exception as exc:
                 last_error = exc
+        # A block page removes the form, which must not read as a form problem.
+        ensure_not_blocked(driver)
         if attempt < attempts - 1:
             time.sleep(1.5)
     raise last_error  # type: ignore[misc]
@@ -263,6 +335,10 @@ def _click_submit(driver, field, button_ids, timeout: int, logger) -> None:
         button.click()
     else:
         field.send_keys(Keys.ENTER)
+
+
+def _on_login_path(driver) -> bool:
+    return "/account-security/login" in urlsplit(driver.current_url).path
 
 
 def _authenticated(driver) -> bool:
@@ -292,11 +368,50 @@ def _at_best_matches(driver) -> bool:
 
 
 def _go_to_best_matches(driver) -> None:
-    if not _at_best_matches(driver):
-        driver.get(BEST_MATCHES_URL)
     # A 403 block page is served at the requested URL, so the address alone
     # cannot tell a loaded feed from a refusal.
     ensure_not_blocked(driver)
+    # A redirect to the login path is left to the login flow: requesting the
+    # feed from there would send one more request, possibly after a refusal.
+    if _at_best_matches(driver) or _on_login_path(driver):
+        return
+    driver.get(BEST_MATCHES_URL)
+    ensure_not_blocked(driver)
+
+
+def _open_best_matches(driver, settings: Settings):
+    """Open Best Matches and wait for evidence of what it actually shows.
+
+    The address alone proves nothing, because the page can still leave for the
+    login path. Returns ``True`` once a job tile renders, the username field if
+    a login form appears instead, and ``False`` if the feed address shows
+    neither in time. On the login path the wait lasts as long as the login
+    flow's own, since it may need manual verification.
+    """
+
+    _go_to_best_matches(driver)
+    deadline = time.monotonic() + FEED_READY_TIMEOUT
+    redirected = False
+    while True:
+        ensure_not_blocked(driver)
+        field = _visible_element(driver, USERNAME_FIELD_IDS)
+        if field is not None:
+            return field
+        on_login_path = _on_login_path(driver)
+        if on_login_path and not redirected:
+            redirected = True
+            deadline = time.monotonic() + settings.verification_timeout
+        if not on_login_path and _at_best_matches(driver) and _job_tile_rendered(driver):
+            return True
+        if time.monotonic() >= deadline:
+            break
+        time.sleep(0.5)
+    if on_login_path:
+        raise TimeoutException(
+            "Upwork did not display the login form within "
+            f"{settings.verification_timeout} seconds; current URL: {driver.current_url}"
+        )
+    return False
 
 
 def _visible_element_by_id(driver, element_id: str):
@@ -327,28 +442,38 @@ def _login_warning(text: str) -> str | None:
     return next((marker for marker in markers if marker in text), None)
 
 
-def login(driver, settings: Settings, logger: Callable[[str], None]) -> None:
+def login(driver, settings: Settings, logger: Callable[[str], None]) -> bool:
+    """Authenticate and open Best Matches.
+
+    Returns ``True`` once a job tile confirms the session and ``False`` when the
+    feed address showed no evidence either way.
+    """
+
     if _authenticated(driver):
-        _go_to_best_matches(driver)
-        return
+        login_step = _open_best_matches(driver, settings)
+    else:
+        # Open the target page directly. A persistent profile is normally still
+        # signed in, and routing through the login page makes the browser follow
+        # a redirect and then start a second top-level navigation within a
+        # second, which Cloudflare scores as automation. An expired session
+        # simply redirects here to the login form, where the flow below continues.
+        ensure_not_blocked(driver)
+        driver.get(BEST_MATCHES_URL)
+        ensure_not_blocked(driver)
+        try:
+            login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
+        except TimeoutException:
+            ensure_not_blocked(driver)
+            if _at_best_matches(driver) or _on_login_path(driver):
+                raise
+            # Neither the feed nor the login page came back; retry on the latter.
+            driver.get(LOGIN_URL)
+            login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
+        if login_step is True:
+            login_step = _open_best_matches(driver, settings)
 
-    # Open the target page directly. A persistent profile is normally still
-    # signed in, and routing through the login page makes the browser follow a
-    # redirect and then start a second top-level navigation within a second,
-    # which Cloudflare scores as automation. An expired session simply
-    # redirects here to the login form, where the flow below continues.
-    driver.get(BEST_MATCHES_URL)
-    ensure_not_blocked(driver)
-    try:
-        login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
-    except TimeoutException:
-        # Neither the feed nor a login form came back; retry on the login page.
-        driver.get(LOGIN_URL)
-        login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
-
-    if login_step is True:
-        _go_to_best_matches(driver)
-        return
+    if isinstance(login_step, bool):
+        return login_step
 
     _dismiss_cookie_consent(driver)
 
@@ -367,9 +492,16 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> None:
 
     password = None
     if settings.password is not None:
+
+        def password_step_or_block(current_driver):
+            ensure_not_blocked(current_driver)
+            return _authenticated(current_driver) or _visible_element(
+                current_driver, PASSWORD_FIELD_IDS
+            )
+
         try:
             password_step = WebDriverWait(driver, PASSWORD_STEP_TIMEOUT).until(
-                lambda d: _authenticated(d) or _visible_element(d, PASSWORD_FIELD_IDS)
+                password_step_or_block
             )
             if password_step is not True:
                 password = password_step
@@ -404,8 +536,10 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> None:
     while time.monotonic() < deadline:
         ensure_not_blocked(driver)
         if _authenticated(driver):
-            _go_to_best_matches(driver)
-            return
+            result = _open_best_matches(driver, settings)
+            if isinstance(result, bool):
+                return result
+            # The feed turned back into a login form; keep waiting on it.
         if not challenge_reported and _cloudflare_challenge(driver):
             logger("Cloudflare is verifying the browser; waiting for it to finish")
             challenge_reported = True
@@ -418,6 +552,7 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> None:
             )
             reported_warning = warning
         time.sleep(1)
+    ensure_not_blocked(driver)
     raise TimeoutException(
         f"Authentication did not complete within {settings.verification_timeout} seconds; "
         f"current URL: {driver.current_url}"

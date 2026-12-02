@@ -18,6 +18,8 @@ import paths changed.
 - `--repair-from-snapshot` to fill empty `job_tags` and `job_proposals` of stored jobs from saved
   snapshots; it never overwrites a non-empty value and never adds jobs.
 - Per-run counts of posts without skills or a proposal bucket, with a warning when most lack them.
+- Log lines for Upwork background responses with status 401, 403, or 429, limited to the status,
+  scheme, host, path, and Cloudflare headers (#32).
 - Real-time scrape progress and inserted/updated/failed/skipped job summaries.
 - Scrape summaries now distinguish changed jobs from unchanged existing jobs.
 - Manual login support for Google-, Apple-, and two-step verification flows when
@@ -41,6 +43,12 @@ import paths changed.
 
 ### Fixed
 
+- The block message now claims the request never reached Upwork only when every recorded Upwork page
+  response was a 403. After a 2xx or 3xx it reports a later refusal, and otherwise it says that this
+  is not known. No further navigation follows a refusal, including from a redirect to login, and a
+  block that appears after scrolling is reported as one (#32).
+- Authentication is reported as ready only once a job tile renders. Otherwise a scrape warns and
+  continues, and `--validate-login` fails (#32).
 - Login follows Upwork's redesigned two-step form and waits for the Cloudflare Turnstile check
   before submitting each step, instead of timing out while the old `#login_username` form was
   replaced.
