@@ -1280,23 +1280,36 @@ def test_a_failure_after_the_snapshot_does_not_quit_twice(
 # --- parallel formatting -------------------------------------------------------------
 
 
-class SlowPost(RecordingPost):
-    """Fake transport that takes ``delay`` seconds and tracks how many calls overlap."""
+# Only stops a broken run from hanging; no test passes or fails on how fast the machine is.
+HANG_GUARD_SECONDS = 30
 
-    def __init__(self, delay):
+
+class GatedPost(RecordingPost):
+    """Fake transport whose calls return only once four of them are in flight together."""
+
+    def __init__(self):
         super().__init__()
-        self.delay = delay
         self.in_flight = self.peak = 0
         self.threads = set()
         self.lock = threading.Lock()
+        self.barrier = threading.Barrier(4, timeout=HANG_GUARD_SECONDS)
+        self.fifth = threading.Event()
+        self.ceiling_checked = threading.Event()
 
     def __call__(self, *args):
         with self.lock:
             self.in_flight += 1
             self.peak = max(self.peak, self.in_flight)
             self.threads.add(threading.current_thread())
+            if self.in_flight > 4:
+                self.fifth.set()
         try:
-            time.sleep(self.delay)
+            self.barrier.wait()  # breaks, failing the calls, if fewer than four overlap
+            if not self.ceiling_checked.is_set():
+                # Hold the first four for a while so that a fifth call can show up. A slow
+                # machine can only make a fifth be missed, never make this test fail.
+                self.fifth.wait(1)
+                self.ceiling_checked.set()
             return super().__call__(*args)
         finally:
             with self.lock:
@@ -1304,17 +1317,14 @@ class SlowPost(RecordingPost):
 
 
 def test_calls_run_in_parallel_up_to_the_limit(monkeypatch, tmp_path):
-    post = SlowPost(0.1)
+    post = GatedPost()
 
-    started = time.monotonic()
     conn = _live_run(monkeypatch, tmp_path, 20, post)
-    elapsed = time.monotonic() - started
 
     assert post.peak == 4
     assert app.MAX_PARALLEL_FORMAT_CALLS == 4
     assert len(post.calls) == 20
     assert threading.main_thread() not in post.threads
-    assert elapsed < 20 * 0.1 / 2  # about a quarter of the serial 2 s
     assert all(_formatted(conn).values())
 
 
@@ -1326,7 +1336,7 @@ def test_each_result_is_durable_before_the_other_calls_finish(monkeypatch, tmp_p
         def __call__(self, url, headers, body, timeout):
             if "new0" not in json.loads(body)["messages"][1]["content"]:
                 # Held back until the first result is visible to another connection.
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
                 while time.monotonic() < deadline and not first_saved.is_set():
                     other = sqlite3.connect(tmp_path / "jobs.db")
                     saved = other.execute(
@@ -1357,7 +1367,7 @@ def test_progress_is_logged_while_formatting_runs(monkeypatch, tmp_path, caplog)
             text = json.loads(body)["messages"][1]["content"]
             if "new1" in text:
                 # The last call waits until the first one's progress line is out.
-                deadline = time.monotonic() + 5
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
                 while time.monotonic() < deadline and "1/2 completed" not in caplog.text:
                     time.sleep(0.01)
                 logged_before_call["new1"] = list(_messages(caplog))
@@ -1383,7 +1393,7 @@ def test_heartbeat_is_logged_when_nothing_completes(monkeypatch, tmp_path, caplo
 
     class Post(RecordingPost):
         def __call__(self, *args):
-            deadline = time.monotonic() + 5
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
             while time.monotonic() < deadline and "Still formatting" not in caplog.text:
                 time.sleep(0.01)
             seen.append("Still formatting: 0/1 completed" in caplog.text)
@@ -1407,7 +1417,7 @@ def test_interrupt_starts_no_queued_call_and_restores_the_handler(monkeypatch, t
                 workers.append(threading.current_thread())
                 if len(workers) == app.MAX_PARALLEL_FORMAT_CALLS:
                     os.kill(os.getpid(), signal.SIGINT)
-            release.wait(5)
+            release.wait(HANG_GUARD_SECONDS)
             return super().__call__(*args)
 
     previous = signal.signal(signal.SIGINT, signal.default_int_handler)
@@ -1420,7 +1430,8 @@ def test_interrupt_starts_no_queued_call_and_restores_the_handler(monkeypatch, t
         signal.signal(signal.SIGINT, previous)
         release.set()
     for worker in workers:
-        worker.join(5)
+        worker.join(HANG_GUARD_SECONDS)
+        assert not worker.is_alive()
 
     assert len(workers) == app.MAX_PARALLEL_FORMAT_CALLS
     assert "Formatting interrupted: 10 of 10 jobs left unformatted" in caplog.text
