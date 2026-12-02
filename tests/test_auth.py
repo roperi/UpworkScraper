@@ -377,13 +377,69 @@ def test_redirect_to_a_login_form_runs_the_login_flow(monkeypatch):
     assert driver.visited_urls == [BEST_MATCHES_URL]
 
 
+def _fake_clock(monkeypatch, driver, changes=None):
+    """Advance time only on sleeps, applying each change once its second is reached."""
+
+    now = [0.0]
+    pending = sorted((changes or {}).items())
+
+    def sleep(seconds):
+        now[0] += seconds
+        while pending and pending[0][0] <= now[0]:
+            for name, value in pending.pop(0)[1].items():
+                setattr(driver, name, value)
+
+    monkeypatch.setattr(auth.time, "monotonic", lambda: now[0])
+    monkeypatch.setattr(auth.time, "sleep", sleep)
+    return now
+
+
+def _redirected_driver(monkeypatch, changes=None):
+    """The feed address turns into the login path one second after loading."""
+
+    driver = FakeDriver("about:blank")
+    driver.tiles = 0
+    changes = {1: {"current_url": LOGIN_REDIRECT_URL}, **(changes or {})}
+    return driver, _fake_clock(monkeypatch, driver, changes)
+
+
+def test_login_form_may_take_the_verification_timeout_after_a_redirect(monkeypatch):
+    class Button(FakeElement):
+        def click(self):
+            driver.current_url, driver.fields, driver.tiles = BEST_MATCHES_URL, {}, 1
+
+    class UsernameField(FakeElement):
+        def clear(self):
+            pass
+
+        def send_keys(self, _keys):
+            pass
+
+    form = {"username_username": UsernameField(), "username_password_continue": Button()}
+    driver, now = _redirected_driver(monkeypatch, {90: {"fields": form}})
+
+    assert auth.login(driver, _settings(verification_timeout=100), lambda _message: None) is True
+    assert now[0] >= 90
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
+def test_block_page_long_after_a_redirect_is_a_refusal(monkeypatch):
+    driver, _now = _redirected_driver(monkeypatch, {90: {"blocked": True}})
+
+    with pytest.raises(auth.UpworkBlockedError):
+        auth.login(driver, _settings(verification_timeout=100), lambda _message: None)
+
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
 def test_redirect_without_form_or_block_times_out_without_navigating(monkeypatch):
-    monkeypatch.setattr(auth, "FEED_READY_TIMEOUT", 0.01)
-    driver = PollingDriver(monkeypatch, {"current_url": LOGIN_REDIRECT_URL})
+    driver, now = _redirected_driver(monkeypatch)
 
-    with pytest.raises(TimeoutException, match="login form"):
-        auth.login(driver, _settings(), lambda _message: None)
+    with pytest.raises(TimeoutException, match="login form within 100 seconds"):
+        auth.login(driver, _settings(verification_timeout=100), lambda _message: None)
 
+    # Counted from the moment the login path was seen.
+    assert 101 <= now[0] <= 102
     assert driver.visited_urls == [BEST_MATCHES_URL]
 
 

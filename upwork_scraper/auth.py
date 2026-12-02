@@ -361,23 +361,28 @@ def _go_to_best_matches(driver) -> None:
     ensure_not_blocked(driver)
 
 
-def _open_best_matches(driver):
+def _open_best_matches(driver, settings: Settings):
     """Open Best Matches and wait for evidence of what it actually shows.
 
     The address alone proves nothing, because the page can still leave for the
     login path. Returns ``True`` once a job tile renders, the username field if
     a login form appears instead, and ``False`` if the feed address shows
-    neither in time.
+    neither in time. On the login path the wait lasts as long as the login
+    flow's own, since it may need manual verification.
     """
 
     _go_to_best_matches(driver)
     deadline = time.monotonic() + FEED_READY_TIMEOUT
+    redirected = False
     while True:
         ensure_not_blocked(driver)
         field = _visible_element(driver, USERNAME_FIELD_IDS)
         if field is not None:
             return field
         on_login_path = _on_login_path(driver)
+        if on_login_path and not redirected:
+            redirected = True
+            deadline = time.monotonic() + settings.verification_timeout
         if not on_login_path and _at_best_matches(driver) and _job_tile_rendered(driver):
             return True
         if time.monotonic() >= deadline:
@@ -386,7 +391,7 @@ def _open_best_matches(driver):
     if on_login_path:
         raise TimeoutException(
             "Upwork did not display the login form within "
-            f"{FEED_READY_TIMEOUT} seconds; current URL: {driver.current_url}"
+            f"{settings.verification_timeout} seconds; current URL: {driver.current_url}"
         )
     return False
 
@@ -427,7 +432,7 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> bool:
     """
 
     if _authenticated(driver):
-        login_step = _open_best_matches(driver)
+        login_step = _open_best_matches(driver, settings)
     else:
         # Open the target page directly. A persistent profile is normally still
         # signed in, and routing through the login page makes the browser follow
@@ -447,7 +452,7 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> bool:
             driver.get(LOGIN_URL)
             login_step = _wait_for_login_field(driver, settings.verification_timeout, logger)
         if login_step is True:
-            login_step = _open_best_matches(driver)
+            login_step = _open_best_matches(driver, settings)
 
     if isinstance(login_step, bool):
         return login_step
@@ -506,7 +511,7 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> bool:
     while time.monotonic() < deadline:
         ensure_not_blocked(driver)
         if _authenticated(driver):
-            result = _open_best_matches(driver)
+            result = _open_best_matches(driver, settings)
             if isinstance(result, bool):
                 return result
             # The feed turned back into a login form; keep waiting on it.

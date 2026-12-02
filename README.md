@@ -196,7 +196,9 @@ can contain identifiers.
 
 Authentication is reported as ready only after a job tile renders. If the Best Matches address shows
 neither a job tile, a login form, nor the block page within 45 seconds, a scrape logs a warning that
-authentication is unconfirmed and continues, so that a snapshot is still saved.
+authentication is unconfirmed and continues, so that a snapshot is still saved. If the page moves to
+the login path instead, the scraper waits up to the verification timeout for the login form or the
+block page, without navigating.
 
 Because each retry from the same session extends the block:
 
