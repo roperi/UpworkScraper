@@ -169,8 +169,8 @@ it is Cloudflare's bot scoring rejecting the automated browser session. The same
 usually still load Upwork normally in Chrome, and a `curl` request from that machine is blocked
 outright, so it does not indicate a network fault.
 
-The block page can also replace a later load, after Upwork has already served a page. The cause of
-that is not known. The error message says which case occurred, or that it is unknown when no page
+The block page can also replace a later load, after Upwork has answered an earlier page request with
+a page or a redirect. The cause of that is not known. The error message says which case occurred, or that it is unknown when no page
 load was recorded. After detecting the block page the scraper makes no further navigation.
 
 The scraper detects that page and stops immediately with a message naming the block instead of

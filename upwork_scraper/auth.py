@@ -64,8 +64,8 @@ FIRST_LOAD_BLOCKED_MESSAGE = (
     "network is fine and only the automation session is being penalised."
 )
 LATER_LOAD_BLOCKED_MESSAGE = (
-    "Upwork served a page, then a later load was refused: Cloudflare returned "
-    f"{_BLOCK_PAGE} at {{url}}. The cause is not known; the response lines in this log "
+    "Upwork answered an earlier page request, then a later load was refused: Cloudflare "
+    f"returned {_BLOCK_PAGE} at {{url}}. The cause is not known; the response lines in this log "
     f"show what was refused. {_RETRY_ADVICE}"
 )
 UNKNOWN_LOAD_BLOCKED_MESSAGE = (

@@ -43,8 +43,8 @@ import paths changed.
 
 ### Fixed
 
-- A block page after Upwork has already served a page is no longer reported as a request that never
-  reached Upwork; no further navigation follows a refusal, including from a redirect to login; and
+- A block page after Upwork has answered an earlier page request is no longer reported as a request
+  that never reached Upwork; no further navigation follows a refusal, including from a redirect to login; and
   a block that appears after scrolling is reported as one (#32).
 - Authentication is reported as ready only once a job tile renders. Otherwise a scrape warns and
   continues, and `--validate-login` fails (#32).

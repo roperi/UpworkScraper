@@ -999,7 +999,7 @@ def _refuse(*_args):
 
 
 NEVER_REACHED = "never reached Upwork"
-SERVED_THEN_REFUSED = "Upwork served a page, then a later load was refused"
+SERVED_THEN_REFUSED = "Upwork answered an earlier page request, then a later load was refused"
 
 
 @pytest.mark.parametrize("argv", [(), ("--validate-login",)])
@@ -1170,3 +1170,23 @@ def test_block_between_loading_and_snapshot_is_a_refusal(monkeypatch, tmp_path, 
     assert "You have been blocked" in caplog.text
     assert "No job links" not in caplog.text
     assert not (tmp_path / "snapshots").exists()
+
+
+def test_a_bare_redirect_before_the_block_counts_as_answered(monkeypatch, tmp_path, caplog):
+    redirect = {
+        "method": "Network.requestWillBeSent",
+        "params": {
+            "requestId": "1",
+            "type": "Document",
+            "request": {"url": LOGIN_REDIRECT_URL},
+            "redirectResponse": {"url": FEED_URL, "status": 302},
+        },
+    }
+    driver = LoggedDriver(
+        {"message": json.dumps({"message": redirect})}, _document_entry(LOGIN_REDIRECT_URL, 403)
+    )
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, login=_refuse) is False
+
+    assert SERVED_THEN_REFUSED in caplog.text
+    assert "served a page" not in caplog.text
