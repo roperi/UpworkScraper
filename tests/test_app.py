@@ -1,5 +1,6 @@
 import json
 import logging
+import re
 import sqlite3
 import threading
 import time
@@ -1339,3 +1340,54 @@ def test_each_result_is_durable_before_the_other_calls_finish(monkeypatch, tmp_p
     _live_run(monkeypatch, tmp_path, 2, Post())
 
     assert seen == [True]
+
+
+def _messages(caplog):
+    return [record.getMessage() for record in caplog.records]
+
+
+def test_progress_is_logged_while_formatting_runs(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    logged_before_call = {}
+
+    class Post(RecordingPost):
+        def __call__(self, url, headers, body, timeout):
+            text = json.loads(body)["messages"][1]["content"]
+            if "new1" in text:
+                # The last call waits until the first one's progress line is out.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and "1/2 completed" not in caplog.text:
+                    time.sleep(0.01)
+                logged_before_call["new1"] = list(_messages(caplog))
+            return super().__call__(url, headers, body, timeout)
+
+    _live_run(monkeypatch, tmp_path, 2, Post())
+
+    during = "\n".join(logged_before_call["new1"])
+    assert "Formatting 2 job descriptions" in during
+    assert "scraped jobs are already saved" in during
+    assert "safe to interrupt" in during
+    assert re.search(r"1/2 completed \(\d+ s elapsed\)", during)
+    assert re.search(r"2/2 completed \(\d+ s elapsed\)", caplog.text)
+    assert FORMAT_KEY not in caplog.text
+
+
+def test_heartbeat_is_logged_when_nothing_completes(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    assert app.FORMAT_HEARTBEAT_SECONDS == 15
+    monkeypatch.setattr(app, "FORMAT_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(app, "FORMAT_POLL_SECONDS", 0.01)
+    seen = []
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline and "Still formatting" not in caplog.text:
+                time.sleep(0.01)
+            seen.append("Still formatting: 0/1 completed" in caplog.text)
+            return super().__call__(*args)
+
+    _live_run(monkeypatch, tmp_path, 1, Post())
+
+    assert seen == [True]
+    assert FORMAT_KEY not in caplog.text

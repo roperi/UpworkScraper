@@ -43,6 +43,8 @@ JOB_COUNT_STABLE_POLLS = 3
 JOB_COUNT_STABLE_TIMEOUT = 30
 MAX_FORMAT_CALLS = 50
 MAX_PARALLEL_FORMAT_CALLS = 4
+FORMAT_HEARTBEAT_SECONDS = 15
+FORMAT_POLL_SECONDS = 0.2
 SNAPSHOT_DIR = Path(__file__).resolve().parents[1] / "log" / "snapshots"
 
 
@@ -616,6 +618,14 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
         except Exception as exc:
             logger.warning("Formatting job failed: %s", type(exc).__name__)
 
+    started = last_line = time.monotonic()
+    if total:
+        logger.info(
+            "Formatting %d job descriptions (up to %d at a time); scraped jobs are already "
+            "saved, so it is safe to interrupt with Ctrl+C",
+            total,
+            MAX_PARALLEL_FORMAT_CALLS,
+        )
     # Daemon threads, not concurrent.futures: its workers are joined at interpreter
     # exit, so a call blocked in HTTP would keep an interrupted run alive.
     for _ in range(min(MAX_PARALLEL_FORMAT_CALLS, total)):
@@ -625,23 +635,41 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
 
     completed = 0
     while completed < total:
-        job_id, result, usage, error = done.get()
+        try:
+            job_id, result, usage, error = done.get(timeout=FORMAT_POLL_SECONDS)
+        except queue.Empty:
+            now = time.monotonic()
+            if now - last_line >= FORMAT_HEARTBEAT_SECONDS:
+                logger.info(
+                    "Still formatting: %d/%d completed (%.0f s elapsed)",
+                    completed,
+                    total,
+                    now - started,
+                )
+                last_line = now
+            continue
         completed += 1
         tokens += sum(usage)
         if error is not None:
             logger.warning("Formatting job failed: %s", error)
-        if result is None:
-            continue
-        try:
-            cursor.execute(
-                "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
-                (result, job_id),
-            )
-            conn.commit()
-            formatted += 1
-        except Exception as exc:
-            conn.rollback()
-            logger.warning("Formatting job failed: %s", type(exc).__name__)
+        if result is not None:
+            try:
+                cursor.execute(
+                    "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
+                    (result, job_id),
+                )
+                conn.commit()
+                formatted += 1
+            except Exception as exc:
+                conn.rollback()
+                logger.warning("Formatting job failed: %s", type(exc).__name__)
+        last_line = time.monotonic()
+        logger.info(
+            "Description formatting progress: %d/%d completed (%.0f s elapsed)",
+            completed,
+            total,
+            last_line - started,
+        )
 
     if skipped:
         logger.info(
