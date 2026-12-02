@@ -13,6 +13,11 @@ import paths changed.
   description text of new jobs is sent to OpenRouter and a paragraph- and bullet-structured copy
   is saved in the new `job_description_formatted` column, validated to contain the same words as
   the original. Off by default; `--no-format` skips it for a run; existing databases are upgraded automatically (#28).
+- Description formatting runs up to 4 requests in parallel, logs progress while it runs, and can be
+  interrupted with Ctrl+C without losing scraped jobs or completed results. It waits longer before
+  retrying a rate-limited request, asks the model not to reason (falling back if that is rejected
+  with HTTP 400), and logs prompt, completion, and reasoning token counts and elapsed time (#34).
+- `.gitignore` entries for SQLite journal, WAL, and shared-memory files (#34).
 - Feed snapshots saved to `log/snapshots/` before parsing, and `--from-snapshot` to import one
   into the database without scraping.
 - `--repair-from-snapshot` to fill empty `job_tags` and `job_proposals` of stored jobs from saved
@@ -36,6 +41,8 @@ import paths changed.
   `Proposals:` label is no longer stored as a value (#24).
 
 - Authentication now reuses an already-authenticated persistent browser profile.
+- The browser closes as soon as the feed snapshot is saved, and scraped jobs are committed before
+  description formatting starts (#34).
 - Reorganized database and parsing modules under `upwork_scraper`.
 - CI now uses the Makefile quality gate.
 - SQLite is the only supported persistence format.
