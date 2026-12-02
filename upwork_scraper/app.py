@@ -4,12 +4,18 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import random
 import re
+import signal
 import sqlite3
 import sys
+import threading
 import time
 from argparse import ArgumentParser
+from collections import Counter
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -40,6 +46,9 @@ SCROLL_PAUSE_SECONDS = 0.5
 JOB_COUNT_STABLE_POLLS = 3
 JOB_COUNT_STABLE_TIMEOUT = 30
 MAX_FORMAT_CALLS = 50
+MAX_PARALLEL_FORMAT_CALLS = 4
+FORMAT_HEARTBEAT_SECONDS = 15
+FORMAT_POLL_SECONDS = 0.2
 SNAPSHOT_DIR = Path(__file__).resolve().parents[1] / "log" / "snapshots"
 
 
@@ -554,21 +563,78 @@ def _process_jobs(
     return counts
 
 
-def _format_new_jobs(job_ids: list[str], cursor, settings, logger) -> None:
-    """Store a model-formatted description for jobs inserted in this run.
+def _close_browser(driver, logger: logging.Logger) -> None:
+    if driver is None:
+        return
+    try:
+        driver.quit()
+    except Exception:
+        logger.warning("Browser was already closed")
 
-    Best effort: a failure leaves the column NULL and never affects the scrape.
+
+@contextmanager
+def _interrupt_flag() -> Iterator[list[bool]]:
+    """Record Ctrl+C instead of raising, so that a database write is never cut short.
+
+    The yielded list becomes non-empty on SIGINT. A caller's own handler, or an
+    ignored signal, is left alone.
     """
 
-    attempted = formatted = 0
-    tokens = 0
+    interrupted: list[bool] = []
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield interrupted
+        return
+    signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
+    try:
+        yield interrupted
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
 
-    def add_tokens(count: int) -> None:
-        nonlocal tokens
-        tokens += count
 
+def _format_worker(
+    pending: queue.SimpleQueue, done: queue.SimpleQueue, stop: threading.Event, settings
+) -> None:
+    """Make model calls for queued jobs. HTTP only: the database stays on the main thread."""
+
+    while not stop.is_set():
+        try:
+            job_id, text = pending.get_nowait()
+        except queue.Empty:
+            return
+        result = error = None
+        usage: list[dict[str, int]] = []
+        try:
+            result = format_description(
+                text,
+                api_key=settings.openrouter_api_key,
+                model=settings.openrouter_model,
+                on_usage=usage.append,
+                cancelled=stop.is_set,
+            )
+        except BaseException as exc:  # always report back, or the main thread waits forever
+            error = type(exc).__name__
+        done.put((job_id, result, usage, error))
+
+
+def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None:
+    """Store a model-formatted description for jobs inserted in this run.
+
+    Calls run in parallel and each result is committed as it arrives. Best effort:
+    a failure leaves the column NULL and never affects the scrape. Ctrl+C stops
+    the step without waiting for calls in flight.
+    """
+
+    formatted = 0
+    tokens: Counter[str] = Counter()
     to_format = job_ids[:MAX_FORMAT_CALLS]
     skipped = len(job_ids) - len(to_format)
+    pending: queue.SimpleQueue = queue.SimpleQueue()
+    done: queue.SimpleQueue = queue.SimpleQueue()
+    stop = threading.Event()
+    total = 0
     for job_id in to_format:
         try:
             row = cursor.execute(
@@ -576,34 +642,99 @@ def _format_new_jobs(job_ids: list[str], cursor, settings, logger) -> None:
             ).fetchone()
             if row is None or not row[0]:
                 continue
-            attempted += 1
-            result = format_description(
-                row[0],
-                api_key=settings.openrouter_api_key,
-                model=settings.openrouter_model,
-                on_usage=add_tokens,
-            )
-            if result is None:
-                continue
-            cursor.execute(
-                "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
-                (result, job_id),
-            )
-            formatted += 1
+            pending.put((job_id, row[0]))
+            total += 1
         except Exception as exc:
             logger.warning("Formatting job failed: %s", type(exc).__name__)
+
+    completed = 0
+    started = last_line = time.monotonic()
+    with _interrupt_flag() as interrupted:
+        if total:
+            logger.info(
+                "Formatting %d job descriptions (up to %d at a time); scraped jobs are already "
+                "saved, so it is safe to interrupt with Ctrl+C",
+                total,
+                MAX_PARALLEL_FORMAT_CALLS,
+            )
+        # Daemon threads, not concurrent.futures: its workers are joined at interpreter
+        # exit, so a call blocked in HTTP would keep an interrupted run alive.
+        for _ in range(min(MAX_PARALLEL_FORMAT_CALLS, total)):
+            threading.Thread(
+                target=_format_worker, args=(pending, done, stop, settings), daemon=True
+            ).start()
+
+        while completed < total:
+            if interrupted:
+                stop.set()
+            try:
+                # Once stopped, only collect the results that have already arrived.
+                job_id, result, usage, error = done.get(
+                    block=not stop.is_set(), timeout=FORMAT_POLL_SECONDS
+                )
+            except queue.Empty:
+                if stop.is_set():
+                    break
+                now = time.monotonic()
+                if now - last_line >= FORMAT_HEARTBEAT_SECONDS:
+                    logger.info(
+                        "Still formatting: %d/%d completed (%.0f s elapsed)",
+                        completed,
+                        total,
+                        now - started,
+                    )
+                    last_line = now
+                continue
+            completed += 1
+            for counts in usage:
+                tokens.update(counts)
+            if error is not None:
+                logger.warning("Formatting job failed: %s", error)
+            if result is not None:
+                try:
+                    cursor.execute(
+                        "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
+                        (result, job_id),
+                    )
+                    conn.commit()
+                    formatted += 1
+                except Exception as exc:
+                    conn.rollback()
+                    logger.warning("Formatting job failed: %s", type(exc).__name__)
+            last_line = time.monotonic()
+            logger.info(
+                "Description formatting progress: %d/%d completed (%.0f s elapsed)",
+                completed,
+                total,
+                last_line - started,
+            )
+    if stop.is_set() and completed < total:
+        logger.warning(
+            "Formatting interrupted: %d of %d jobs left unformatted; scraped jobs and "
+            "completed results are saved",
+            total - completed,
+            total,
+        )
+
     if skipped:
         logger.info(
             "Description formatting call cap reached: %d new jobs left unformatted", skipped
         )
+    detail = ", ".join(
+        f"{name} {tokens[f'{name}_tokens']}"
+        for name in ("prompt", "completion", "reasoning")
+        if f"{name}_tokens" in tokens
+    )
     logger.info(
         "Description formatting: %d attempted, %d formatted, %d rejected or failed, "
-        "%d skipped by cap, %d tokens",
-        attempted,
+        "%d skipped by cap, %d tokens%s, %.1f s elapsed",
+        completed,
         formatted,
-        attempted - formatted,
+        completed - formatted,
         skipped,
-        tokens,
+        tokens["total_tokens"],
+        f" ({detail})" if detail else "",
+        time.monotonic() - started,
     )
 
 
@@ -718,11 +849,7 @@ def main(argv: list[str] | None = None) -> bool:
             return False
         finally:
             recorder.finish(driver, logger)
-            if driver is not None:
-                try:
-                    driver.quit()
-                except Exception:
-                    logger.warning("Browser was already closed")
+            _close_browser(driver, logger)
 
     if args.repair_from_snapshot:
         return _repair_main(args.repair_from_snapshot, settings, logger)
@@ -774,6 +901,10 @@ def main(argv: list[str] | None = None) -> bool:
 
         ensure_not_blocked(driver)
         snapshot = _save_snapshot(driver, logger, "after job list load")
+        # Everything else works from the snapshot, so the browser is no longer needed.
+        recorder.finish(driver, logger)
+        _close_browser(driver, logger)
+        driver = None
         job_posts, job_urls = _posts_and_urls(snapshot, settings.first_name)
         logger.info("Parsed %d job posts and found %d job links", len(job_posts), len(job_urls))
         if not job_urls:
@@ -785,9 +916,10 @@ def main(argv: list[str] | None = None) -> bool:
             )
         new_job_ids: list[str] = []
         counts = _process_jobs(job_posts, job_urls, cursor, logger, new_job_ids)
-        if settings.formatting_enabled and not args.no_format and new_job_ids:
-            _format_new_jobs(new_job_ids, cursor, settings, logger)
+        # Save the scraped jobs before the slow, optional formatting step.
         conn.commit()
+        if settings.formatting_enabled and not args.no_format and new_job_ids:
+            _format_new_jobs(new_job_ids, conn, cursor, settings, logger)
         logger.info(
             "Scraping completed: %d job posts processed (%d inserted, %d updated, "
             "%d unchanged, %d failed, %d skipped); database commit succeeded",
@@ -809,11 +941,7 @@ def main(argv: list[str] | None = None) -> bool:
         return False
     finally:
         recorder.finish(driver, logger)
-        if driver is not None:
-            try:
-                driver.quit()
-            except Exception:
-                logger.warning("Browser was already closed")
+        _close_browser(driver, logger)
         cursor.close()
         conn.close()
 

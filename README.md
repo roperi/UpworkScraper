@@ -274,6 +274,8 @@ Upwork Scraper performs the following tasks:
 2. Scrapes job postings from Upwork Best Matches page.
 3. Parses job details and stores them in a SQLite database.
 
+The browser is closed as soon as the page snapshot is saved, before the jobs are parsed.
+
 During a scrape, progress logs report each scroll step, the number of visible job links, parsing
 counts, and periodic insert/update/unchanged/failure totals. The final message reports inserted,
 updated, unchanged, failed, and skipped jobs after the database commit succeeds. An updated job has
@@ -290,7 +292,17 @@ which restores paragraph breaks and `-` bullets. The result is saved in the
 * The description text of new jobs is sent to OpenRouter and the chosen model provider. Nothing
   else is sent, and existing jobs are never sent. Check your use against their terms.
 * This is a paid service billed by OpenRouter per token. At most 50 jobs are formatted per run;
-  the run log reports the calls made and tokens used.
+  the run log reports the calls made, the tokens used (prompt, completion, and reasoning where
+  reported), and the time taken.
+* Up to 4 requests run at a time. The log shows progress as each one completes, and a line every
+  15 seconds while none does.
+* Scraped jobs are saved before formatting starts, and each result as it arrives, so Ctrl+C is
+  safe at that point. It leaves the remaining jobs unformatted without waiting for requests in
+  progress; those requests may still be billed.
+* A timeout, server error, or rate limit is retried once. After a rate limit the retry waits for
+  the `Retry-After` seconds given, at most 30, or 5 seconds if none are given.
+* Requests ask the model not to reason (`reasoning.effort: "none"`). If one is answered with HTTP
+  400, it is sent once more without that option.
 * The model's output is stored only if it contains exactly the same words as the original.
   Otherwise, or if the request fails, the column stays empty; it is not retried on later runs.
 * `--check-config` shows whether formatting is enabled and which model, never the key.

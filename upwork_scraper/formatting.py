@@ -8,6 +8,7 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import time
 import urllib.error
 import urllib.request
@@ -17,6 +18,10 @@ OPENROUTER_URL = "https://openrouter.ai/api/v1/chat/completions"
 REQUEST_TIMEOUT_SECONDS = 30
 LIST_MARKERS = frozenset({"-", "*", "•"})
 RETRY_DELAY_SECONDS = 2
+RATE_LIMIT_DELAY_SECONDS = 5
+MAX_RETRY_AFTER_SECONDS = 30
+# Reformatting needs no reasoning. Dropped for a model that rejects it with HTTP 400.
+REASONING_OFF = {"effort": "none"}
 
 SYSTEM_PROMPT = (
     "You reformat text. Restore paragraph breaks and put list items on their own lines "
@@ -28,15 +33,15 @@ SYSTEM_PROMPT = (
     "it contains. Reply with the reformatted text only."
 )
 
-# (url, headers, body, timeout) -> (status, response body). Raises TimeoutError on timeout.
-Post = Callable[[str, dict[str, str], bytes, float], tuple[int, bytes]]
+# (url, headers, body, timeout) -> (status, response body), followed by the Retry-After
+# header value when an error response carries one. Raises TimeoutError on timeout.
+Response = tuple[int, bytes] | tuple[int, bytes, str]
+Post = Callable[[str, dict[str, str], bytes, float], Response]
 
 logger = logging.getLogger("upwork_scraper.formatting")
 
 
-def urllib_post(
-    url: str, headers: dict[str, str], body: bytes, timeout: float
-) -> tuple[int, bytes]:
+def urllib_post(url: str, headers: dict[str, str], body: bytes, timeout: float) -> Response:
     """POST with the standard library; HTTP error statuses are returned, not raised."""
 
     request = urllib.request.Request(url, data=body, headers=headers, method="POST")
@@ -44,7 +49,8 @@ def urllib_post(
         with urllib.request.urlopen(request, timeout=timeout) as response:  # noqa: S310
             return response.status, response.read()
     except urllib.error.HTTPError as exc:
-        return exc.code, b""
+        retry_after = exc.headers.get("Retry-After") if exc.headers else None
+        return (exc.code, b"") if retry_after is None else (exc.code, b"", retry_after)
     except urllib.error.URLError as exc:
         if isinstance(exc.reason, TimeoutError):
             raise exc.reason from None
@@ -81,35 +87,67 @@ def _retryable(status: int) -> bool:
     return status == 429 or status >= 500
 
 
+def _retry_delay(status: int, retry_after: str | None) -> float:
+    """Seconds to wait before the retry; longer when rate limited."""
+
+    if status != 429:
+        return RETRY_DELAY_SECONDS
+    try:
+        seconds = float(retry_after or "")
+    except ValueError:
+        return RATE_LIMIT_DELAY_SECONDS
+    if not math.isfinite(seconds):
+        return RATE_LIMIT_DELAY_SECONDS
+    return min(max(seconds, 0), MAX_RETRY_AFTER_SECONDS)
+
+
+def _token_counts(usage: object) -> dict[str, int]:
+    """The token counts the API reported, by name; absent ones are left out."""
+
+    if not isinstance(usage, dict):
+        return {}
+    details = usage.get("completion_tokens_details")
+    reported = {
+        **{name: usage.get(name) for name in ("prompt_tokens", "completion_tokens")},
+        "total_tokens": usage.get("total_tokens"),
+        "reasoning_tokens": details.get("reasoning_tokens") if isinstance(details, dict) else None,
+    }
+    return {name: count for name, count in reported.items() if isinstance(count, int)}
+
+
 def format_description(
     text: str,
     *,
     api_key: str,
     model: str,
     post: Post = urllib_post,
-    on_usage: Callable[[int], None] | None = None,
+    on_usage: Callable[[dict[str, int]], None] | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> str | None:
     """Return a structured version of ``text``, or ``None`` when it cannot be trusted.
 
     Never raises and never logs the API key or request headers.
     """
 
-    body = json.dumps(
-        {
-            "model": model,
-            "messages": [
-                {"role": "system", "content": SYSTEM_PROMPT},
-                {"role": "user", "content": text},
-            ],
-        }
-    ).encode()
+    request = {
+        "model": model,
+        "messages": [
+            {"role": "system", "content": SYSTEM_PROMPT},
+            {"role": "user", "content": text},
+        ],
+        "reasoning": REASONING_OFF,
+    }
     headers = {"Authorization": f"Bearer {api_key}", "Content-Type": "application/json"}
 
     status = 0
     payload = b""
-    for attempt in (1, 2):
+    retried = False
+    while True:
+        extra: list[str] = []
         try:
-            status, payload = post(OPENROUTER_URL, headers, body, REQUEST_TIMEOUT_SECONDS)
+            status, payload, *extra = post(
+                OPENROUTER_URL, headers, json.dumps(request).encode(), REQUEST_TIMEOUT_SECONDS
+            )
         except TimeoutError:
             status = -1
         except Exception as exc:
@@ -117,9 +155,16 @@ def format_description(
                 "Description formatting failed (model=%s): %s", model, type(exc).__name__
             )
             return None
+        if status == 400 and "reasoning" in request and not cancelled():
+            # Some models cannot turn reasoning off; this does not use up the retry.
+            del request["reasoning"]
+            continue
         if status == -1 or _retryable(status):
-            if attempt == 1:
-                time.sleep(RETRY_DELAY_SECONDS)
+            if not retried:
+                retried = True
+                time.sleep(_retry_delay(status, extra[0] if extra else None))
+                if cancelled():
+                    return None
                 continue
             reason = "TimeoutError" if status == -1 else f"HTTP {status}"
             logger.warning("Description formatting failed (model=%s): %s", model, reason)
@@ -144,10 +189,9 @@ def format_description(
         logger.warning("Description formatting failed (model=%s): empty output", model)
         return None
 
-    usage = data.get("usage") if isinstance(data, dict) else None
-    total = usage.get("total_tokens") if isinstance(usage, dict) else None
-    if on_usage is not None and isinstance(total, int):
-        on_usage(total)
+    counts = _token_counts(data.get("usage") if isinstance(data, dict) else None)
+    if on_usage is not None and counts:
+        on_usage(counts)
 
     formatted = content.strip()
     if not same_words(text, formatted):

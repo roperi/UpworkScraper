@@ -1,6 +1,11 @@
 import json
 import logging
+import os
+import re
+import signal
 import sqlite3
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1195,3 +1200,274 @@ def test_a_bare_redirect_before_the_block_counts_as_answered(monkeypatch, tmp_pa
 
     assert SERVED_THEN_REFUSED in caplog.text
     assert "served a page" not in caplog.text
+
+
+# --- early browser close and commit-first --------------------------------------------
+
+
+def test_jobs_are_committed_before_the_first_formatting_call(monkeypatch, tmp_path):
+    seen = []
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            other = sqlite3.connect(tmp_path / "jobs.db")
+            seen.append(other.execute("SELECT COUNT(*) FROM jobs").fetchone()[0])
+            other.close()
+            return super().__call__(*args)
+
+    _live_run(monkeypatch, tmp_path, 3, Post())
+
+    assert seen == [3, 3, 3]
+
+
+def test_browser_is_finished_and_closed_before_database_work(monkeypatch, tmp_path):
+    events = []
+    real_finish = app.ResponseRecorder.finish
+    real_process = app._process_jobs
+
+    def finish(recorder, driver, logger):
+        if driver is not None:
+            events.append("recorder finished")
+        real_finish(recorder, driver, logger)
+
+    def process(*args, **kwargs):
+        events.append("database")
+        return real_process(*args, **kwargs)
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            events.append("model call")
+            return super().__call__(*args)
+
+    monkeypatch.setattr(app.ResponseRecorder, "finish", finish)
+    monkeypatch.setattr(app, "_process_jobs", process)
+    monkeypatch.setattr(FakeDriver, "quit", lambda self: events.append("quit"))
+
+    _live_run(monkeypatch, tmp_path, 1, Post())
+
+    assert events == ["recorder finished", "quit", "database", "model call"]
+
+
+@pytest.mark.parametrize("quit_fails", [False, True])
+def test_a_failure_after_the_snapshot_does_not_quit_twice(
+    monkeypatch, tmp_path, caplog, quit_fails
+):
+    quits = []
+
+    def quit_browser(self):
+        quits.append(True)
+        if quit_fails:
+            raise RuntimeError("gone")
+
+    quits_before_database = []
+
+    def broken(*_args, **_kwargs):
+        quits_before_database.append(len(quits))
+        raise sqlite3.OperationalError("invented failure")
+
+    monkeypatch.setattr(BrowserDriver, "quit", quit_browser)
+    monkeypatch.setattr(app, "_process_jobs", broken)
+    monkeypatch.setattr(app_auth, "FEED_READY_TIMEOUT", 0)
+
+    assert _run_with_driver(monkeypatch, tmp_path, BrowserDriver()) is False
+
+    assert quits_before_database == [1]
+    assert quits == [True]
+    assert ("Browser was already closed" in caplog.text) is quit_fails
+    assert "Scraping failed" in caplog.text
+
+
+# --- parallel formatting -------------------------------------------------------------
+
+
+# Only stops a broken run from hanging; no test passes or fails on how fast the machine is.
+HANG_GUARD_SECONDS = 30
+
+
+class GatedPost(RecordingPost):
+    """Fake transport whose calls return only once four of them are in flight together."""
+
+    def __init__(self):
+        super().__init__()
+        self.in_flight = self.peak = 0
+        self.threads = set()
+        self.lock = threading.Lock()
+        self.barrier = threading.Barrier(4, timeout=HANG_GUARD_SECONDS)
+        self.fifth = threading.Event()
+        self.ceiling_checked = threading.Event()
+
+    def __call__(self, *args):
+        with self.lock:
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+            self.threads.add(threading.current_thread())
+            if self.in_flight > 4:
+                self.fifth.set()
+        try:
+            self.barrier.wait()  # breaks, failing the calls, if fewer than four overlap
+            if not self.ceiling_checked.is_set():
+                # Hold the first four for a while so that a fifth call can show up. A slow
+                # machine can only make a fifth be missed, never make this test fail.
+                self.fifth.wait(1)
+                self.ceiling_checked.set()
+            return super().__call__(*args)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+
+
+def test_calls_run_in_parallel_up_to_the_limit(monkeypatch, tmp_path):
+    post = GatedPost()
+
+    conn = _live_run(monkeypatch, tmp_path, 20, post)
+
+    assert post.peak == 4
+    assert app.MAX_PARALLEL_FORMAT_CALLS == 4
+    assert len(post.calls) == 20
+    assert threading.main_thread() not in post.threads
+    assert all(_formatted(conn).values())
+
+
+def test_each_result_is_durable_before_the_other_calls_finish(monkeypatch, tmp_path):
+    first_saved = threading.Event()
+    seen = []
+
+    class Post(RecordingPost):
+        def __call__(self, url, headers, body, timeout):
+            if "new0" not in json.loads(body)["messages"][1]["content"]:
+                # Held back until the first result is visible to another connection.
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
+                while time.monotonic() < deadline and not first_saved.is_set():
+                    other = sqlite3.connect(tmp_path / "jobs.db")
+                    saved = other.execute(
+                        "SELECT COUNT(job_description_formatted) FROM jobs"
+                    ).fetchone()[0]
+                    other.close()
+                    if saved:
+                        first_saved.set()
+                    time.sleep(0.01)
+                seen.append(first_saved.is_set())
+            return super().__call__(url, headers, body, timeout)
+
+    _live_run(monkeypatch, tmp_path, 2, Post())
+
+    assert seen == [True]
+
+
+def _messages(caplog):
+    return [record.getMessage() for record in caplog.records]
+
+
+def test_progress_is_logged_while_formatting_runs(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    logged_before_call = {}
+
+    class Post(RecordingPost):
+        def __call__(self, url, headers, body, timeout):
+            text = json.loads(body)["messages"][1]["content"]
+            if "new1" in text:
+                # The last call waits until the first one's progress line is out.
+                deadline = time.monotonic() + HANG_GUARD_SECONDS
+                while time.monotonic() < deadline and "1/2 completed" not in caplog.text:
+                    time.sleep(0.01)
+                logged_before_call["new1"] = list(_messages(caplog))
+            return super().__call__(url, headers, body, timeout)
+
+    _live_run(monkeypatch, tmp_path, 2, Post())
+
+    during = "\n".join(logged_before_call["new1"])
+    assert "Formatting 2 job descriptions" in during
+    assert "scraped jobs are already saved" in during
+    assert "safe to interrupt" in during
+    assert re.search(r"1/2 completed \(\d+ s elapsed\)", during)
+    assert re.search(r"2/2 completed \(\d+ s elapsed\)", caplog.text)
+    assert FORMAT_KEY not in caplog.text
+
+
+def test_heartbeat_is_logged_when_nothing_completes(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    assert app.FORMAT_HEARTBEAT_SECONDS == 15
+    monkeypatch.setattr(app, "FORMAT_HEARTBEAT_SECONDS", 0.05)
+    monkeypatch.setattr(app, "FORMAT_POLL_SECONDS", 0.01)
+    seen = []
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            deadline = time.monotonic() + HANG_GUARD_SECONDS
+            while time.monotonic() < deadline and "Still formatting" not in caplog.text:
+                time.sleep(0.01)
+            seen.append("Still formatting: 0/1 completed" in caplog.text)
+            return super().__call__(*args)
+
+    _live_run(monkeypatch, tmp_path, 1, Post())
+
+    assert seen == [True]
+    assert FORMAT_KEY not in caplog.text
+
+
+def test_interrupt_starts_no_queued_call_and_restores_the_handler(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    release = threading.Event()
+    lock = threading.Lock()
+    workers = []
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            with lock:
+                workers.append(threading.current_thread())
+                if len(workers) == app.MAX_PARALLEL_FORMAT_CALLS:
+                    os.kill(os.getpid(), signal.SIGINT)
+            release.wait(HANG_GUARD_SECONDS)
+            return super().__call__(*args)
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        conn = _live_run(monkeypatch, tmp_path, 10, Post())
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl+C was not handled")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        release.set()
+    for worker in workers:
+        worker.join(HANG_GUARD_SECONDS)
+        assert not worker.is_alive()
+
+    assert len(workers) == app.MAX_PARALLEL_FORMAT_CALLS
+    assert "Formatting interrupted: 10 of 10 jobs left unformatted" in caplog.text
+    assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (10,)
+
+
+def test_rate_limited_calls_never_fail_the_run(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    post = RecordingPost(lambda n: (429, b"", "1"))
+
+    conn = _live_run(monkeypatch, tmp_path, 3, post)
+
+    assert len(post.calls) == 6
+    assert set(_formatted(conn).values()) == {None}
+    assert "0 formatted, 3 rejected or failed" in caplog.text
+    assert FORMAT_KEY not in caplog.text
+
+
+def test_summary_reports_token_detail_and_elapsed_time(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+
+    class Post(RecordingPost):
+        def __call__(self, url, headers, body, timeout):
+            status, payload = super().__call__(url, headers, body, timeout)
+            data = json.loads(payload)
+            data["usage"] = {
+                "prompt_tokens": 7,
+                "completion_tokens": 3,
+                "total_tokens": 10,
+                "completion_tokens_details": {"reasoning_tokens": 1},
+            }
+            return status, json.dumps(data).encode()
+
+    _live_run(monkeypatch, tmp_path, 2, Post())
+
+    assert re.search(
+        r"20 tokens \(prompt 14, completion 6, reasoning 2\), \d+\.\d s elapsed", caplog.text
+    )
