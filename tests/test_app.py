@@ -1425,3 +1425,38 @@ def test_interrupt_starts_no_queued_call_and_restores_the_handler(monkeypatch, t
     assert len(workers) == app.MAX_PARALLEL_FORMAT_CALLS
     assert "Formatting interrupted: 10 of 10 jobs left unformatted" in caplog.text
     assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (10,)
+
+
+def test_rate_limited_calls_never_fail_the_run(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    monkeypatch.setattr(time, "sleep", lambda _seconds: None)
+    post = RecordingPost(lambda n: (429, b"", "1"))
+
+    conn = _live_run(monkeypatch, tmp_path, 3, post)
+
+    assert len(post.calls) == 6
+    assert set(_formatted(conn).values()) == {None}
+    assert "0 formatted, 3 rejected or failed" in caplog.text
+    assert FORMAT_KEY not in caplog.text
+
+
+def test_summary_reports_token_detail_and_elapsed_time(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+
+    class Post(RecordingPost):
+        def __call__(self, url, headers, body, timeout):
+            status, payload = super().__call__(url, headers, body, timeout)
+            data = json.loads(payload)
+            data["usage"] = {
+                "prompt_tokens": 7,
+                "completion_tokens": 3,
+                "total_tokens": 10,
+                "completion_tokens_details": {"reasoning_tokens": 1},
+            }
+            return status, json.dumps(data).encode()
+
+    _live_run(monkeypatch, tmp_path, 2, Post())
+
+    assert re.search(
+        r"20 tokens \(prompt 14, completion 6, reasoning 2\), \d+\.\d s elapsed", caplog.text
+    )

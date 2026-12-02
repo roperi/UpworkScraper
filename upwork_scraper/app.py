@@ -13,6 +13,7 @@ import sys
 import threading
 import time
 from argparse import ArgumentParser
+from collections import Counter
 from collections.abc import Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
@@ -604,7 +605,7 @@ def _format_worker(
         except queue.Empty:
             return
         result = error = None
-        usage: list[int] = []
+        usage: list[dict[str, int]] = []
         try:
             result = format_description(
                 text,
@@ -626,7 +627,8 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
     the step without waiting for calls in flight.
     """
 
-    formatted = tokens = 0
+    formatted = 0
+    tokens: Counter[str] = Counter()
     to_format = job_ids[:MAX_FORMAT_CALLS]
     skipped = len(job_ids) - len(to_format)
     pending: queue.SimpleQueue = queue.SimpleQueue()
@@ -646,8 +648,8 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
             logger.warning("Formatting job failed: %s", type(exc).__name__)
 
     completed = 0
+    started = last_line = time.monotonic()
     with _interrupt_flag() as interrupted:
-        started = last_line = time.monotonic()
         if total:
             logger.info(
                 "Formatting %d job descriptions (up to %d at a time); scraped jobs are already "
@@ -684,7 +686,8 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
                     last_line = now
                 continue
             completed += 1
-            tokens += sum(usage)
+            for counts in usage:
+                tokens.update(counts)
             if error is not None:
                 logger.warning("Formatting job failed: %s", error)
             if result is not None:
@@ -717,14 +720,21 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
         logger.info(
             "Description formatting call cap reached: %d new jobs left unformatted", skipped
         )
+    detail = ", ".join(
+        f"{name} {tokens[f'{name}_tokens']}"
+        for name in ("prompt", "completion", "reasoning")
+        if f"{name}_tokens" in tokens
+    )
     logger.info(
         "Description formatting: %d attempted, %d formatted, %d rejected or failed, "
-        "%d skipped by cap, %d tokens",
+        "%d skipped by cap, %d tokens%s, %.1f s elapsed",
         completed,
         formatted,
         completed - formatted,
         skipped,
-        tokens,
+        tokens["total_tokens"],
+        f" ({detail})" if detail else "",
+        time.monotonic() - started,
     )
 
 

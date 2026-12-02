@@ -202,7 +202,7 @@ def test_unexpected_exception_returns_none_without_retry():
 def test_usage_is_reported_when_present():
     seen = []
     run(FakePost(reply(STRUCTURED, usage={"total_tokens": 42})), on_usage=seen.append)
-    assert seen == [42]
+    assert seen == [{"total_tokens": 42}]
     seen.clear()
     run(FakePost(reply(STRUCTURED)), on_usage=seen.append)
     assert seen == []
@@ -253,3 +253,79 @@ def test_no_retry_once_cancelled():
     post = FakePost(TimeoutError(), reply(STRUCTURED))
     assert run(post, cancelled=lambda: True) is None
     assert len(post.calls) == 1
+
+
+def test_usage_detail_includes_prompt_completion_and_reasoning_tokens():
+    usage = {
+        "prompt_tokens": 30,
+        "completion_tokens": 12,
+        "total_tokens": 42,
+        "completion_tokens_details": {"reasoning_tokens": 5},
+        "cost": 0.1,
+    }
+    seen = []
+    run(FakePost(reply(STRUCTURED, usage=usage)), on_usage=seen.append)
+    assert seen == [
+        {"prompt_tokens": 30, "completion_tokens": 12, "total_tokens": 42, "reasoning_tokens": 5}
+    ]
+
+
+@pytest.mark.parametrize(
+    ("retry_after", "delay"),
+    [
+        ("7", 7),
+        ("0", 0),
+        ("900", 30),
+        (None, 5),
+        ("Wed, 21 Oct 2015 07:28:00 GMT", 5),
+        ("nan", 5),
+        ("-3", 0),
+    ],
+)
+def test_rate_limit_backs_off_before_the_one_retry(sleeps, retry_after, delay):
+    limited = (429, b"") if retry_after is None else (429, b"", retry_after)
+    post = FakePost(limited, reply(STRUCTURED))
+    assert run(post) == STRUCTURED
+    assert len(post.calls) == 2
+    assert sleeps == [delay]
+
+
+def test_reasoning_is_requested_off():
+    post = FakePost(reply(STRUCTURED))
+    run(post)
+    assert post.calls[0][2]["reasoning"] == {"effort": "none"}
+
+
+def test_http_400_is_retried_once_without_the_reasoning_option(sleeps):
+    post = FakePost((400, b""), reply(STRUCTURED))
+    assert run(post) == STRUCTURED
+    first, second = (call[2] for call in post.calls)
+    assert "reasoning" in first
+    assert second == {key: value for key, value in first.items() if key != "reasoning"}
+    assert sleeps == []
+
+
+def test_a_second_http_400_gives_up(caplog):
+    caplog.set_level(logging.WARNING)
+    post = FakePost((400, b""), (400, b""))
+    assert run(post) is None
+    assert len(post.calls) == 2
+    assert "HTTP 400" in caplog.text
+    assert KEY not in caplog.text
+
+
+def test_the_reasoning_fallback_keeps_the_one_retry(sleeps):
+    post = FakePost((400, b""), TimeoutError(), reply(STRUCTURED))
+    assert run(post) == STRUCTURED
+    assert len(post.calls) == 3
+    assert sleeps == [formatting.RETRY_DELAY_SECONDS]
+
+
+def test_default_transport_reports_retry_after(monkeypatch):
+    import urllib.error
+
+    def raise_http(request, timeout):
+        raise urllib.error.HTTPError(request.full_url, 429, "x", {"Retry-After": "12"}, None)
+
+    monkeypatch.setattr(formatting.urllib.request, "urlopen", raise_http)
+    assert formatting.urllib_post("https://x.invalid", {}, b"{}", 1) == (429, b"", "12")
