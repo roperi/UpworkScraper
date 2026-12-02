@@ -932,3 +932,99 @@ def test_background_refusal_during_a_successful_scrape_is_logged(monkeypatch, tm
 
     assert "Refused background response 429 for https://www.upwork.com/api/example (" in caplog.text
     assert "q=1" not in caplog.text
+
+
+FEED_URL = "https://www.upwork.com/nx/s/find-work/best-matches"
+LOGIN_REDIRECT_URL = "https://www.upwork.com/ab/account-security/login?redir=%2Fnx%2Ffind-work"
+
+
+def _document_entry(url, status):
+    return {
+        "message": json.dumps(
+            {
+                "message": {
+                    "method": "Network.responseReceived",
+                    "params": {"type": "Document", "response": {"url": url, "status": status}},
+                }
+            }
+        )
+    }
+
+
+class LoggedDriver(FakeDriver):
+    """A fake browser whose performance log is consumed as it is read."""
+
+    def __init__(self, *entries):
+        super().__init__()
+        self.pending = list(entries)
+
+    def get_log(self, _log_type):
+        entries, self.pending = self.pending, []
+        return entries
+
+
+def _run_with_driver(monkeypatch, tmp_path, driver, argv=(), login=None, load=None):
+    """Run main() with fakes only; nothing is written outside ``tmp_path``."""
+
+    settings = Settings(
+        username="user@example.com",
+        password="secret",
+        first_name="FirstName",
+        database_path=tmp_path / "jobs.db",
+    )
+    monkeypatch.setattr(app, "load_settings", lambda: settings)
+    monkeypatch.setattr(app, "_logger", lambda level: logging.getLogger("upwork_scraper"))
+    monkeypatch.setattr(
+        app, "launch_driver", lambda s: (driver, BrowserSpec(Path("/usr/bin/chrome"), "1"))
+    )
+    monkeypatch.setattr(app, "SNAPSHOT_DIR", tmp_path / "snapshots")
+    monkeypatch.setattr(app, "login", login or (lambda *a: True))
+    monkeypatch.setattr(app, "_load_job_list", load or (lambda *a: None))
+    return app.main(list(argv))
+
+
+def _refuse(*_args):
+    raise app_auth.UpworkBlockedError(LOGIN_REDIRECT_URL)
+
+
+NEVER_REACHED = "never reached Upwork"
+SERVED_THEN_REFUSED = "Upwork served a page, then a later load was refused"
+
+
+@pytest.mark.parametrize("argv", [(), ("--validate-login",)])
+@pytest.mark.parametrize(
+    "statuses, present, absent",
+    [
+        ((403,), [NEVER_REACHED, "first load"], [SERVED_THEN_REFUSED]),
+        ((200, 403), [SERVED_THEN_REFUSED], [NEVER_REACHED, "bot scoring", "first load"]),
+        ((), ["unknown"], [NEVER_REACHED, SERVED_THEN_REFUSED, "bot scoring"]),
+    ],
+)
+def test_refusal_message_matches_the_load_history(
+    monkeypatch, tmp_path, caplog, argv, statuses, present, absent
+):
+    driver = LoggedDriver(*(_document_entry(FEED_URL, status) for status in statuses))
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, argv, login=_refuse) is False
+
+    [message] = [r.getMessage() for r in caplog.records if r.levelno == logging.ERROR]
+    for text in [*present, LOGIN_REDIRECT_URL, "Do not retry immediately"]:
+        assert text in message
+    for text in absent:
+        assert text not in message
+
+
+def test_document_drained_earlier_still_counts_as_served(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    driver = LoggedDriver(_document_entry(FEED_URL, 200))
+
+    def refused_while_loading(*_args):
+        assert driver.pending == []  # the 200 was already drained after login
+        driver.pending.append(_document_entry(LOGIN_REDIRECT_URL, 403))
+        _refuse()
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, load=refused_while_loading) is False
+
+    assert SERVED_THEN_REFUSED in caplog.text
+    assert caplog.text.count(f"Response 200 for {FEED_URL}") == 1
+    assert caplog.text.count(f"Response 403 for {LOGIN_REDIRECT_URL}") == 1

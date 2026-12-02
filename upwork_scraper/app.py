@@ -20,7 +20,7 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.support import expected_conditions as EC
 from selenium.webdriver.support.ui import WebDriverWait
 
-from .auth import UpworkBlockedError, ensure_not_blocked, login
+from .auth import UpworkBlockedError, blocked_message, ensure_not_blocked, login
 from .browser import discover_browser, launch_driver
 from .config import ConfigurationError, load_settings, validate_proxy_server
 from .database import connect_to_db, create_db, resolve_database_path
@@ -704,7 +704,7 @@ def main(argv: list[str] | None = None) -> bool:
             return True
         except UpworkBlockedError as exc:
             recorder.log(driver, logger)
-            logger.error("%s", exc)
+            logger.error("%s", blocked_message(exc.url, recorder.page_served()))
             return False
         except Exception:
             recorder.log(driver, logger)
@@ -791,7 +791,7 @@ def main(argv: list[str] | None = None) -> bool:
         return True
     except UpworkBlockedError as exc:
         recorder.log(driver, logger)
-        logger.error("%s", exc)
+        logger.error("%s", blocked_message(exc.url, recorder.page_served()))
         return False
     except Exception:
         recorder.log(driver, logger)

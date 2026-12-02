@@ -249,7 +249,7 @@ def test_login_fails_fast_when_cloudflare_blocks_the_login_page():
     try:
         auth.login(driver, settings, lambda _message: None)
     except auth.UpworkBlockedError as exc:
-        assert "bot scoring" in str(exc)
+        assert exc.url == BEST_MATCHES_URL
     else:
         raise AssertionError("expected UpworkBlockedError while Cloudflare blocks the network")
 

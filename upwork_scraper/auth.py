@@ -51,25 +51,53 @@ return text.includes('you have been blocked')
   || text.includes('unable to access upwork.com')
   || text.includes('why have i been blocked');
 """
-BLOCKED_MESSAGE = (
-    "Cloudflare refused to pass {url} through to Upwork and returned its "
-    '"You have been blocked" page. The request never reached Upwork, so this is bot '
+_BLOCK_PAGE = 'its "You have been blocked" page'
+_RETRY_ADVICE = (
+    "Do not retry immediately: each attempt extends the block. Wait several minutes, then run once."
+)
+FIRST_LOAD_BLOCKED_MESSAGE = (
+    "Cloudflare refused the first load: it would not pass {url} through to Upwork and "
+    f"returned {_BLOCK_PAGE}. The request never reached Upwork, so this is bot "
     "scoring rejecting this automated browser session, not a login or page problem. "
-    "Do not retry immediately: each attempt extends the block. Wait several minutes, "
-    "then run once. If Upwork loads normally in your own Chrome on this machine, the "
+    f"{_RETRY_ADVICE} If Upwork loads normally in your own Chrome on this machine, the "
     "network is fine and only the automation session is being penalised."
 )
+LATER_LOAD_BLOCKED_MESSAGE = (
+    "Upwork served a page, then a later load was refused: Cloudflare returned "
+    f"{_BLOCK_PAGE} at {{url}}. The cause is not known; the response lines in this log "
+    f"show what was refused. {_RETRY_ADVICE}"
+)
+UNKNOWN_LOAD_BLOCKED_MESSAGE = (
+    f"Cloudflare returned {_BLOCK_PAGE} at {{url}}. No page load was recorded, so it is "
+    f"unknown whether an earlier one succeeded. {_RETRY_ADVICE}"
+)
+
+
+def blocked_message(url: str, page_served: bool | None) -> str:
+    """Describe a refusal according to what was served before it, if known."""
+
+    if page_served is None:
+        template = UNKNOWN_LOAD_BLOCKED_MESSAGE
+    elif page_served:
+        template = LATER_LOAD_BLOCKED_MESSAGE
+    else:
+        template = FIRST_LOAD_BLOCKED_MESSAGE
+    return template.format(url=url)
 
 
 class UpworkBlockedError(RuntimeError):
     """Raised when Cloudflare refuses to serve Upwork to the automated browser."""
 
+    def __init__(self, url: str):
+        super().__init__(blocked_message(url, None))
+        self.url = url
+
 
 def _blocked_page(driver) -> bool:
     """Report whether Upwork served Cloudflare's hard block page.
 
-    Unlike an interstitial challenge, this page cannot clear itself: the request
-    never reached Upwork, so no widget, cookie, or reload will recover it.
+    Unlike an interstitial challenge, this page cannot clear itself: no widget,
+    cookie, or reload will recover it.
     """
 
     try:
@@ -89,7 +117,7 @@ def ensure_not_blocked(driver) -> None:
             url = driver.current_url
         except WebDriverException:
             url = BEST_MATCHES_URL
-        raise UpworkBlockedError(BLOCKED_MESSAGE.format(url=url))
+        raise UpworkBlockedError(url)
 
 
 def _visible_button(driver, button_ids=()):
