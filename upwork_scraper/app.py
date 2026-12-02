@@ -315,12 +315,20 @@ def _load_job_list(driver, logger: logging.Logger) -> None:
         driver.execute_script("arguments[0].scrollTop = arguments[0].scrollHeight;", container)
     else:
         driver.execute_script("window.scrollTo(0, document.body.scrollHeight);")
-    WebDriverWait(driver, 120).until(EC.visibility_of_element_located((By.TAG_NAME, "footer")))
+    footer_visible = EC.visibility_of_element_located((By.TAG_NAME, "footer"))
+
+    def footer_or_block(current_driver):
+        # The block page can replace the feed after the last scroll step.
+        ensure_not_blocked(current_driver)
+        return footer_visible(current_driver)
+
+    WebDriverWait(driver, 120).until(footer_or_block)
     previous_count = -1
     stable_polls = 0
 
     def stable_job_count(current_driver) -> bool:
         nonlocal previous_count, stable_polls
+        ensure_not_blocked(current_driver)
         current_count = len(_job_urls(current_driver))
         if current_count == previous_count:
             stable_polls += 1
@@ -690,8 +698,14 @@ def main(argv: list[str] | None = None) -> bool:
             logger.info("Using %s (%s)", browser.executable, browser.version)
             _enable_response_logging(driver)
             logger.info("Validating Upwork login")
-            login(driver, settings, lambda message: logger.warning(message))
+            confirmed = login(driver, settings, lambda message: logger.warning(message))
             recorder.log(driver, logger)
+            if not confirmed:
+                logger.error(
+                    "Upwork login validation failed: authentication is unconfirmed "
+                    "(no job tile rendered)"
+                )
+                return False
             logger.info("Upwork login validation succeeded")
             return True
         except UpworkBlockedError as exc:
@@ -748,13 +762,17 @@ def main(argv: list[str] | None = None) -> bool:
         logger.info("Using %s (%s)", browser.executable, browser.version)
         _enable_response_logging(driver)
         logger.info("Checking Upwork authentication")
-        login(driver, settings, lambda message: logger.warning(message))
-        logger.info("Upwork authentication ready")
+        if login(driver, settings, lambda message: logger.warning(message)):
+            logger.info("Upwork authentication ready")
+        else:
+            # Carry on so that changed markup still leaves a snapshot to inspect.
+            logger.warning("Upwork authentication is unconfirmed: no job tile rendered; continuing")
         recorder.log(driver, logger)
 
         _load_job_list(driver, logger)
         recorder.log(driver, logger)
 
+        ensure_not_blocked(driver)
         snapshot = _save_snapshot(driver, logger, "after job list load")
         job_posts, job_urls = _posts_and_urls(snapshot, settings.first_name)
         logger.info("Parsed %d job posts and found %d job links", len(job_posts), len(job_urls))

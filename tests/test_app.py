@@ -5,6 +5,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from selenium.common.exceptions import NoSuchElementException
 
 from upwork_scraper import app
 from upwork_scraper import auth as app_auth
@@ -32,8 +33,13 @@ class FakeLogger(logging.Logger):
 
 
 class FakeDriver:
+    current_url = "https://www.upwork.com/nx/s/find-work/best-matches"
+
     def __init__(self):
         self.closed = False
+
+    def execute_script(self, _script, *_args):
+        return None
 
     def quit(self):
         self.closed = True
@@ -56,7 +62,7 @@ def test_validate_login_does_not_open_database(monkeypatch):
         "launch_driver",
         lambda current: (driver, BrowserSpec(Path("/usr/bin/google-chrome"), "151.0.0")),
     )
-    monkeypatch.setattr(app, "login", lambda *args: None)
+    monkeypatch.setattr(app, "login", lambda *args: True)
 
     def unexpected_database_access(*args):
         raise AssertionError("login validation must not open the jobs database")
@@ -720,7 +726,7 @@ def _live_run(
     monkeypatch.setattr(
         app, "launch_driver", lambda s: (driver, BrowserSpec(Path("/usr/bin/chrome"), "1"))
     )
-    monkeypatch.setattr(app, "login", lambda *a: None)
+    monkeypatch.setattr(app, "login", lambda *a: True)
     monkeypatch.setattr(app, "_load_job_list", load or (lambda *a: None))
     monkeypatch.setattr(app, "_save_snapshot", lambda *a: {})
     monkeypatch.setattr(app, "_posts_and_urls", lambda *a: (ids, [f"/jobs/{i}/" for i in ids]))
@@ -963,6 +969,9 @@ class LoggedDriver(FakeDriver):
         return entries
 
 
+REAL = object()  # keep the real function instead of a fake
+
+
 def _run_with_driver(monkeypatch, tmp_path, driver, argv=(), login=None, load=None):
     """Run main() with fakes only; nothing is written outside ``tmp_path``."""
 
@@ -978,8 +987,10 @@ def _run_with_driver(monkeypatch, tmp_path, driver, argv=(), login=None, load=No
         app, "launch_driver", lambda s: (driver, BrowserSpec(Path("/usr/bin/chrome"), "1"))
     )
     monkeypatch.setattr(app, "SNAPSHOT_DIR", tmp_path / "snapshots")
-    monkeypatch.setattr(app, "login", login or (lambda *a: True))
-    monkeypatch.setattr(app, "_load_job_list", load or (lambda *a: None))
+    if login is not REAL:
+        monkeypatch.setattr(app, "login", login or (lambda *a: True))
+    if load is not REAL:
+        monkeypatch.setattr(app, "_load_job_list", load or (lambda *a: None))
     return app.main(list(argv))
 
 
@@ -1028,3 +1039,134 @@ def test_document_drained_earlier_still_counts_as_served(monkeypatch, tmp_path, 
     assert SERVED_THEN_REFUSED in caplog.text
     assert caplog.text.count(f"Response 200 for {FEED_URL}") == 1
     assert caplog.text.count(f"Response 403 for {LOGIN_REDIRECT_URL}") == 1
+
+
+class BrowserDriver(LoggedDriver):
+    """Enough of a browser for the real login check and job list loading."""
+
+    page_source = "<html></html>"
+
+    def __init__(self, footer_when_blocked=False):
+        super().__init__()
+        self.current_url = "about:blank"
+        self.blocked = False
+        self.block_at_bottom = False
+        self.footer_when_blocked = footer_when_blocked
+        self.tiles = 1
+        self.visited = []
+
+    def get(self, url):
+        self.visited.append(url)
+        self.current_url = url
+
+    def find_elements(self, _by, _selector):
+        return []
+
+    def find_element(self, _by, _name):
+        if self.blocked and not self.footer_when_blocked:
+            raise NoSuchElementException("no footer")
+        return SimpleNamespace(is_displayed=lambda: True)
+
+    def execute_script(self, script, *_args):
+        if script == app_auth.BLOCKED_PAGE_JS:
+            return self.blocked
+        if script == app_auth.JOB_TILE_COUNT_JS:
+            return self.tiles
+        if script == app._JOB_TILES_JS:
+            links = [] if self.blocked else ["/jobs/Sample_~0200"]
+            return {"tiles": [], "links": links}
+        if "scrollTo(0, document.body.scrollHeight)" in script:
+            self.blocked = self.blocked or self.block_at_bottom
+        return 0 if "scrollY" in script else None
+
+
+UNCONFIRMED = "authentication is unconfirmed"
+
+
+def test_unconfirmed_authentication_warns_and_the_run_continues(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    driver = BrowserDriver()
+    driver.tiles = 0
+    monkeypatch.setattr(app_auth, "FEED_READY_TIMEOUT", 0)
+    loaded = []
+
+    result = _run_with_driver(
+        monkeypatch, tmp_path, driver, login=REAL, load=lambda *a: loaded.append(True)
+    )
+
+    assert loaded == [True]
+    assert list((tmp_path / "snapshots").glob("*.json"))
+    assert [r.levelno for r in caplog.records if UNCONFIRMED in r.getMessage()] == [logging.WARNING]
+    assert "Upwork authentication ready" not in caplog.text
+    assert result is True
+
+
+def test_confirmed_authentication_is_reported_ready(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    driver = BrowserDriver()
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, login=REAL) is True
+
+    assert "Upwork authentication ready" in caplog.text
+    assert UNCONFIRMED not in caplog.text
+
+
+def test_validate_login_fails_when_authentication_is_unconfirmed(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    driver = BrowserDriver()
+    driver.tiles = 0
+    monkeypatch.setattr(app_auth, "FEED_READY_TIMEOUT", 0)
+
+    result = _run_with_driver(monkeypatch, tmp_path, driver, ("--validate-login",), login=REAL)
+
+    assert result is False
+    assert UNCONFIRMED in caplog.text
+    assert "validation succeeded" not in caplog.text
+
+
+def test_feed_redirecting_to_a_refused_login_is_never_ready(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    driver = BrowserDriver()
+    driver.tiles = 0
+
+    def redirect_then_block(_seconds):
+        if driver.current_url == LOGIN_REDIRECT_URL:
+            driver.blocked = True
+        driver.current_url = LOGIN_REDIRECT_URL
+
+    monkeypatch.setattr(app.time, "sleep", redirect_then_block)
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, login=REAL) is False
+
+    assert "Upwork authentication ready" not in caplog.text
+    assert "You have been blocked" in caplog.text
+    assert driver.visited == [app_auth.BEST_MATCHES_URL]
+
+
+@pytest.mark.parametrize("footer_when_blocked", [False, True])
+def test_block_after_the_last_scroll_is_a_refusal(
+    monkeypatch, tmp_path, caplog, footer_when_blocked
+):
+    driver = BrowserDriver(footer_when_blocked)
+    driver.block_at_bottom = True
+    monkeypatch.setattr(app, "SCROLL_STEPS", 1)
+    monkeypatch.setattr(app.time, "sleep", lambda _seconds: None)
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, load=REAL) is False
+
+    assert "You have been blocked" in caplog.text
+    assert "No job links" not in caplog.text
+    assert not (tmp_path / "snapshots").exists()
+
+
+def test_block_between_loading_and_snapshot_is_a_refusal(monkeypatch, tmp_path, caplog):
+    driver = BrowserDriver()
+
+    def block_after_loading(*_args):
+        driver.blocked = True
+
+    assert _run_with_driver(monkeypatch, tmp_path, driver, load=block_after_loading) is False
+
+    assert "You have been blocked" in caplog.text
+    assert "No job links" not in caplog.text
+    assert not (tmp_path / "snapshots").exists()
