@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import json
 import logging
+import queue
 import random
 import re
 import sqlite3
 import sys
+import threading
 import time
 from argparse import ArgumentParser
 from dataclasses import dataclass, field, replace
@@ -40,6 +42,7 @@ SCROLL_PAUSE_SECONDS = 0.5
 JOB_COUNT_STABLE_POLLS = 3
 JOB_COUNT_STABLE_TIMEOUT = 30
 MAX_FORMAT_CALLS = 50
+MAX_PARALLEL_FORMAT_CALLS = 4
 SNAPSHOT_DIR = Path(__file__).resolve().parents[1] / "log" / "snapshots"
 
 
@@ -563,21 +566,44 @@ def _close_browser(driver, logger: logging.Logger) -> None:
         logger.warning("Browser was already closed")
 
 
+def _format_worker(
+    pending: queue.SimpleQueue, done: queue.SimpleQueue, stop: threading.Event, settings
+) -> None:
+    """Make model calls for queued jobs. HTTP only: the database stays on the main thread."""
+
+    while not stop.is_set():
+        try:
+            job_id, text = pending.get_nowait()
+        except queue.Empty:
+            return
+        result = error = None
+        usage: list[int] = []
+        try:
+            result = format_description(
+                text,
+                api_key=settings.openrouter_api_key,
+                model=settings.openrouter_model,
+                on_usage=usage.append,
+            )
+        except BaseException as exc:  # always report back, or the main thread waits forever
+            error = type(exc).__name__
+        done.put((job_id, result, usage, error))
+
+
 def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None:
     """Store a model-formatted description for jobs inserted in this run.
 
-    Best effort: a failure leaves the column NULL and never affects the scrape.
+    Calls run in parallel and each result is committed as it arrives. Best effort:
+    a failure leaves the column NULL and never affects the scrape.
     """
 
-    attempted = formatted = 0
-    tokens = 0
-
-    def add_tokens(count: int) -> None:
-        nonlocal tokens
-        tokens += count
-
+    formatted = tokens = 0
     to_format = job_ids[:MAX_FORMAT_CALLS]
     skipped = len(job_ids) - len(to_format)
+    pending: queue.SimpleQueue = queue.SimpleQueue()
+    done: queue.SimpleQueue = queue.SimpleQueue()
+    stop = threading.Event()
+    total = 0
     for job_id in to_format:
         try:
             row = cursor.execute(
@@ -585,15 +611,28 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
             ).fetchone()
             if row is None or not row[0]:
                 continue
-            attempted += 1
-            result = format_description(
-                row[0],
-                api_key=settings.openrouter_api_key,
-                model=settings.openrouter_model,
-                on_usage=add_tokens,
-            )
-            if result is None:
-                continue
+            pending.put((job_id, row[0]))
+            total += 1
+        except Exception as exc:
+            logger.warning("Formatting job failed: %s", type(exc).__name__)
+
+    # Daemon threads, not concurrent.futures: its workers are joined at interpreter
+    # exit, so a call blocked in HTTP would keep an interrupted run alive.
+    for _ in range(min(MAX_PARALLEL_FORMAT_CALLS, total)):
+        threading.Thread(
+            target=_format_worker, args=(pending, done, stop, settings), daemon=True
+        ).start()
+
+    completed = 0
+    while completed < total:
+        job_id, result, usage, error = done.get()
+        completed += 1
+        tokens += sum(usage)
+        if error is not None:
+            logger.warning("Formatting job failed: %s", error)
+        if result is None:
+            continue
+        try:
             cursor.execute(
                 "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
                 (result, job_id),
@@ -603,6 +642,7 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
         except Exception as exc:
             conn.rollback()
             logger.warning("Formatting job failed: %s", type(exc).__name__)
+
     if skipped:
         logger.info(
             "Description formatting call cap reached: %d new jobs left unformatted", skipped
@@ -610,9 +650,9 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
     logger.info(
         "Description formatting: %d attempted, %d formatted, %d rejected or failed, "
         "%d skipped by cap, %d tokens",
-        attempted,
+        completed,
         formatted,
-        attempted - formatted,
+        completed - formatted,
         skipped,
         tokens,
     )

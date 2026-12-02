@@ -1,6 +1,8 @@
 import json
 import logging
 import sqlite3
+import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -1270,3 +1272,70 @@ def test_a_failure_after_the_snapshot_does_not_quit_twice(
     assert quits == [True]
     assert ("Browser was already closed" in caplog.text) is quit_fails
     assert "Scraping failed" in caplog.text
+
+
+# --- parallel formatting -------------------------------------------------------------
+
+
+class SlowPost(RecordingPost):
+    """Fake transport that takes ``delay`` seconds and tracks how many calls overlap."""
+
+    def __init__(self, delay):
+        super().__init__()
+        self.delay = delay
+        self.in_flight = self.peak = 0
+        self.threads = set()
+        self.lock = threading.Lock()
+
+    def __call__(self, *args):
+        with self.lock:
+            self.in_flight += 1
+            self.peak = max(self.peak, self.in_flight)
+            self.threads.add(threading.current_thread())
+        try:
+            time.sleep(self.delay)
+            return super().__call__(*args)
+        finally:
+            with self.lock:
+                self.in_flight -= 1
+
+
+def test_calls_run_in_parallel_up_to_the_limit(monkeypatch, tmp_path):
+    post = SlowPost(0.1)
+
+    started = time.monotonic()
+    conn = _live_run(monkeypatch, tmp_path, 20, post)
+    elapsed = time.monotonic() - started
+
+    assert post.peak == 4
+    assert app.MAX_PARALLEL_FORMAT_CALLS == 4
+    assert len(post.calls) == 20
+    assert threading.main_thread() not in post.threads
+    assert elapsed < 20 * 0.1 / 2  # about a quarter of the serial 2 s
+    assert all(_formatted(conn).values())
+
+
+def test_each_result_is_durable_before_the_other_calls_finish(monkeypatch, tmp_path):
+    first_saved = threading.Event()
+    seen = []
+
+    class Post(RecordingPost):
+        def __call__(self, url, headers, body, timeout):
+            if "new0" not in json.loads(body)["messages"][1]["content"]:
+                # Held back until the first result is visible to another connection.
+                deadline = time.monotonic() + 5
+                while time.monotonic() < deadline and not first_saved.is_set():
+                    other = sqlite3.connect(tmp_path / "jobs.db")
+                    saved = other.execute(
+                        "SELECT COUNT(job_description_formatted) FROM jobs"
+                    ).fetchone()[0]
+                    other.close()
+                    if saved:
+                        first_saved.set()
+                    time.sleep(0.01)
+                seen.append(first_saved.is_set())
+            return super().__call__(url, headers, body, timeout)
+
+    _live_run(monkeypatch, tmp_path, 2, Post())
+
+    assert seen == [True]
