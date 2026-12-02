@@ -829,6 +829,7 @@ def main(argv: list[str] | None = None) -> bool:
             logger.info("Using %s (%s)", browser.executable, browser.version)
             _enable_response_logging(driver)
             logger.info("Validating Upwork login")
+            recorder.step("authentication")
             confirmed = login(driver, settings, lambda message: logger.warning(message))
             recorder.log(driver, logger)
             if not confirmed:
@@ -889,6 +890,7 @@ def main(argv: list[str] | None = None) -> bool:
         logger.info("Using %s (%s)", browser.executable, browser.version)
         _enable_response_logging(driver)
         logger.info("Checking Upwork authentication")
+        recorder.step("authentication")
         if login(driver, settings, lambda message: logger.warning(message)):
             logger.info("Upwork authentication ready")
         else:
@@ -896,9 +898,11 @@ def main(argv: list[str] | None = None) -> bool:
             logger.warning("Upwork authentication is unconfirmed: no job tile rendered; continuing")
         recorder.log(driver, logger)
 
+        recorder.step("scrolling")
         _load_job_list(driver, logger)
         recorder.log(driver, logger)
 
+        recorder.step("snapshot")
         ensure_not_blocked(driver)
         snapshot = _save_snapshot(driver, logger, "after job list load")
         # Everything else works from the snapshot, so the browser is no longer needed.
