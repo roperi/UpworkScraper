@@ -25,6 +25,8 @@ import paths changed.
 - Per-run counts of posts without skills or a proposal bucket, with a warning when most lack them.
 - Log lines for Upwork background responses with status 401, 403, or 429, limited to the status,
   scheme, host, path, and Cloudflare headers (#32).
+- Response log lines show the response's own time and the run step, and refused background
+  responses over the line cap are summarised by status and address (#35).
 - Real-time scrape progress and inserted/updated/failed/skipped job summaries.
 - Scrape summaries now distinguish changed jobs from unchanged existing jobs.
 - Manual login support for Google-, Apple-, and two-step verification flows when

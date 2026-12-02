@@ -181,21 +181,33 @@ scrolling an empty feed. Every run also logs the HTTP outcome of each Upwork doc
 including the status, `cf-ray`, `cf-mitigated`, and `retry-after` values, for example:
 
 ```
-[INFO] Response 403 for https://www.upwork.com/nx/find-work/best-matches (cf-ray=9d2f...-LHR, cf-mitigated=challenge)
-[INFO] Response 200 for https://www.upwork.com/nx/s/find-work/best-matches (cf-ray=9d2f...-LHR, cf-mitigated=-)
+[INFO] Response 403 for https://www.upwork.com/nx/find-work/best-matches (cf-ray=9d2f...-LHR, cf-mitigated=challenge, retry-after=-, time=12:00:01.250, step=authentication)
+[INFO] Response 200 for https://www.upwork.com/nx/s/find-work/best-matches (cf-ray=9d2f...-LHR, cf-mitigated=-, retry-after=-, time=12:00:04.500, step=authentication)
 ```
 
 Background requests to Upwork that are answered with 401, 403, or 429 are logged too, with only the
 scheme, host, path, and the same three headers (no query string, body, cookies, or other headers):
 
 ```
-[INFO] Refused background response 403 for https://www.upwork.com/example/path (cf-ray=example, cf-mitigated=-, retry-after=-)
+[INFO] Refused background response 403 for https://www.upwork.com/example/path (cf-ray=example, cf-mitigated=-, retry-after=-, time=12:00:12.750, step=scrolling)
 ```
 
-This includes refused responses that the browser itself rejects, for example because of CORS. At
-most 20 such lines are written per run, followed by a count of the rest. Requests that fail without
-any response, or that workers make, may not appear. Review log lines before sharing them, because
-paths can contain identifiers.
+On both kinds of line, `time` is the local time of the response as Chrome reported it, not the time
+the line was written, and `step` is the part of the run in progress at that time: `authentication`
+(also used by `--validate-login`), `scrolling`, or `snapshot`. Either is `-` when it is not known.
+
+This includes refused responses that the browser itself rejects, for example because of CORS; such
+a line is written once Chrome reports the failure, with that time, or at the end of the run with no
+time. At most 20 background lines are written per run. At the end, the rest are counted and
+summarised per status and address, for at most 10 of these groups, largest first:
+
+```
+[INFO] 7 more refused background responses not logged
+[INFO] Not logged: 403 x7 for https://www.upwork.com/example/path (first=12:00:20.000, last=12:00:41.500, steps=scrolling, snapshot)
+```
+
+Requests that fail without any response, or that workers make, may not appear. Review log lines
+before sharing them, because paths can contain identifiers.
 
 Authentication is reported as ready only after a job tile renders. If the Best Matches address shows
 neither a job tile, a login form, nor the block page within 45 seconds, a scrape logs a warning that
