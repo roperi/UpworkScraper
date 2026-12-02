@@ -471,3 +471,134 @@ def test_tile_check_survives_a_replaced_document(monkeypatch):
     driver.tiles = 1
 
     assert auth.login(driver, _settings(), lambda _message: None) is True
+
+
+class CredentialDriver(FakeDriver):
+    """A login form whose steps lead to a password step and then a wait."""
+
+    def __init__(self, block_on):
+        super().__init__("about:blank", redirect_url=None)
+        self.tiles = 0
+        self.block_on = block_on
+        driver = self
+
+        class Field(FakeElement):
+            def clear(self):
+                driver.reach(f"fill {self.text}")
+
+            def send_keys(self, _keys):
+                pass
+
+        class Button(FakeElement):
+            def click(self):
+                if self.value == "username":
+                    driver.fields = {
+                        "login_password": Field("password"),
+                        "login_control_continue": Button("Continue", value="password"),
+                    }
+                driver.reach(f"submit {self.value}")
+
+        self.form = {
+            "username_username": Field("username"),
+            "username_password_continue": Button("Continue", value="username"),
+        }
+
+    def get(self, url):
+        self.visited_urls.append(url)
+        self.current_url, self.fields = LOGIN_REDIRECT_URL, self.form
+
+    def reach(self, step):
+        if step == self.block_on:
+            self.show_block_page()
+
+    def show_block_page(self):
+        # The block page carries none of the form.
+        self.blocked, self.fields, self.tokens = True, {}, []
+
+
+def _expect_refusal(monkeypatch, driver, password="secret"):
+    now = _fake_clock(monkeypatch, driver)
+    settings = Settings(
+        username="user@example.com",
+        password=password,
+        first_name="FirstName",
+        verification_timeout=100,
+    )
+    with pytest.raises(auth.UpworkBlockedError):
+        auth.login(driver, settings, lambda _message: None)
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+    return now
+
+
+@pytest.mark.parametrize(
+    "step", ["fill username", "submit username", "fill password", "submit password"]
+)
+def test_block_page_during_a_credential_step_is_a_refusal(monkeypatch, step):
+    driver = CredentialDriver(block_on=step)
+
+    now = _expect_refusal(monkeypatch, driver)
+
+    # Noticed at once, not after a step's timeout (consent dismissal takes 5 s).
+    assert now[0] < 10
+
+
+@pytest.mark.parametrize("button_id", ["username_password_continue", "login_control_continue"])
+def test_block_page_while_a_submit_button_is_awaited_is_a_refusal(monkeypatch, button_id):
+    """Turnstile has not issued its token when the block page replaces the form."""
+
+    class VerifyingDriver(CredentialDriver):
+        pending_block = False
+
+        def find_elements(self, by, selector):
+            if selector == button_id and selector in self.fields:
+                self.tokens = [FakeElement(value="")]
+                self.pending_block = True
+            return super().find_elements(by, selector)
+
+    driver = VerifyingDriver(block_on=None)
+    clock = _fake_clock(monkeypatch, driver)
+    tick = auth.time.sleep
+
+    def block_on_next_wait(seconds):
+        tick(seconds)
+        if driver.pending_block:
+            driver.show_block_page()
+
+    settings = Settings(
+        username="user@example.com",
+        password="secret",
+        first_name="FirstName",
+        verification_timeout=100,
+    )
+    monkeypatch.setattr(auth.time, "sleep", block_on_next_wait)
+
+    with pytest.raises(auth.UpworkBlockedError):
+        auth.login(driver, settings, lambda _message: None)
+
+    assert clock[0] < 10
+    assert driver.visited_urls == [BEST_MATCHES_URL]
+
+
+def test_block_page_as_the_final_wait_expires_is_a_refusal(monkeypatch):
+    driver = CredentialDriver(block_on=None)
+    now = _fake_clock(monkeypatch, driver)
+    tick = auth.time.sleep
+
+    def block_at_the_deadline(seconds):
+        tick(seconds)
+        # 5 s of consent dismissal, then the whole verification timeout.
+        if now[0] >= 105:
+            driver.show_block_page()
+
+    monkeypatch.setattr(auth.time, "sleep", block_at_the_deadline)
+    settings = Settings(
+        username="user@example.com",
+        password=None,
+        first_name="FirstName",
+        verification_timeout=100,
+    )
+
+    with pytest.raises(auth.UpworkBlockedError):
+        auth.login(driver, settings, lambda _message: None)
+
+    assert driver.visited_urls == [BEST_MATCHES_URL]

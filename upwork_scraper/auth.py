@@ -222,6 +222,7 @@ def _wait_for_submit(driver, button_ids, timeout: int, logger):
     deadline = time.monotonic() + timeout
     challenge_reported = False
     while time.monotonic() < deadline:
+        ensure_not_blocked(driver)
         button = _submit_ready(driver, button_ids)
         if button is not None:
             return button
@@ -304,8 +305,12 @@ def _retry_on_invalid_state(driver, element_ids, use_element, attempts: int = 4)
         else:
             try:
                 return use_element(element)
+            except UpworkBlockedError:
+                raise
             except Exception as exc:
                 last_error = exc
+        # A block page removes the form, which must not read as a form problem.
+        ensure_not_blocked(driver)
         if attempt < attempts - 1:
             time.sleep(1.5)
     raise last_error  # type: ignore[misc]
@@ -474,9 +479,16 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> bool:
 
     password = None
     if settings.password is not None:
+
+        def password_step_or_block(current_driver):
+            ensure_not_blocked(current_driver)
+            return _authenticated(current_driver) or _visible_element(
+                current_driver, PASSWORD_FIELD_IDS
+            )
+
         try:
             password_step = WebDriverWait(driver, PASSWORD_STEP_TIMEOUT).until(
-                lambda d: _authenticated(d) or _visible_element(d, PASSWORD_FIELD_IDS)
+                password_step_or_block
             )
             if password_step is not True:
                 password = password_step
@@ -527,6 +539,7 @@ def login(driver, settings: Settings, logger: Callable[[str], None]) -> bool:
             )
             reported_warning = warning
         time.sleep(1)
+    ensure_not_blocked(driver)
     raise TimeoutException(
         f"Authentication did not complete within {settings.verification_timeout} seconds; "
         f"current URL: {driver.current_url}"
