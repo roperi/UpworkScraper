@@ -170,9 +170,11 @@ network usually still load Upwork normally in Chrome, and a `curl` request from 
 blocked outright, so it does not indicate a network fault.
 
 The block page can also replace a later load, after Upwork has answered an earlier page request with
-a page or a redirect. The cause of that is not known. The error message says which case occurred, or
-that it is unknown when no page load was recorded. After detecting the block page the scraper makes
-no further navigation.
+a page or a redirect (2xx or 3xx). The cause of that is not known. The error message reports a later
+refusal in that case. It says the request never reached Upwork only when page responses were
+recorded and every one was a 403. Otherwise, for example after only a 404 or 500, or with nothing
+recorded, it says that it is not known whether an earlier request reached Upwork. After detecting
+the block page the scraper makes no further navigation.
 
 The scraper detects that page and stops immediately with a message naming the block instead of
 scrolling an empty feed. Every run also logs the HTTP outcome of each Upwork document load,

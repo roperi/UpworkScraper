@@ -163,6 +163,13 @@ def test_page_served_distinguishes_refused_served_and_unknown():
     assert served(_response(FEED_URL, 200), _response(FEED_URL, 403)) is True
     assert served(_redirect(FEED_URL, 302), _response(FEED_URL, 403)) is True
     assert served(_redirect(API_URL, 302, "XHR"), _response(FEED_URL, 403)) is False
+    # Only a history made entirely of 403s supports saying nothing got through.
+    assert served(_response(FEED_URL, 403), _response(FEED_URL, 403)) is False
+    for status in (404, 429, 500):
+        assert served(_response(FEED_URL, status)) is None
+        assert served(_response(FEED_URL, status), _response(FEED_URL, 403)) is None
+        assert served(_response(FEED_URL, 403), _response(FEED_URL, status)) is None
+        assert served(_response(FEED_URL, status), _response(FEED_URL, 200)) is True
 
 
 def test_unavailable_performance_log_is_ignored():

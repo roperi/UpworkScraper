@@ -1000,6 +1000,7 @@ def _refuse(*_args):
 
 NEVER_REACHED = "never reached Upwork"
 SERVED_THEN_REFUSED = "Upwork answered an earlier page request, then a later load was refused"
+NOT_KNOWN = "not known whether an earlier request reached Upwork"
 
 
 @pytest.mark.parametrize("argv", [(), ("--validate-login",)])
@@ -1008,7 +1009,11 @@ SERVED_THEN_REFUSED = "Upwork answered an earlier page request, then a later loa
     [
         ((403,), [NEVER_REACHED, "first load"], [SERVED_THEN_REFUSED]),
         ((200, 403), [SERVED_THEN_REFUSED], [NEVER_REACHED, "bot scoring", "first load"]),
-        ((), ["unknown"], [NEVER_REACHED, SERVED_THEN_REFUSED, "bot scoring"]),
+        ((403, 403), [NEVER_REACHED, "first load"], [SERVED_THEN_REFUSED, NOT_KNOWN]),
+        ((), [NOT_KNOWN], [NEVER_REACHED, SERVED_THEN_REFUSED, "bot scoring"]),
+        ((404, 403), [NOT_KNOWN], [NEVER_REACHED, SERVED_THEN_REFUSED, "bot scoring"]),
+        ((500, 403), [NOT_KNOWN], [NEVER_REACHED, SERVED_THEN_REFUSED, "bot scoring"]),
+        ((429, 403), [NOT_KNOWN], [NEVER_REACHED, SERVED_THEN_REFUSED, "bot scoring"]),
     ],
 )
 def test_refusal_message_matches_the_load_history(

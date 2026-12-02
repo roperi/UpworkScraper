@@ -69,13 +69,13 @@ LATER_LOAD_BLOCKED_MESSAGE = (
     f"show what was refused. {_RETRY_ADVICE}"
 )
 UNKNOWN_LOAD_BLOCKED_MESSAGE = (
-    f"Cloudflare returned {_BLOCK_PAGE} at {{url}}. No page load was recorded, so it is "
-    f"unknown whether an earlier one succeeded. {_RETRY_ADVICE}"
+    f"Cloudflare returned {_BLOCK_PAGE} at {{url}}. It is not known whether an earlier "
+    f"request reached Upwork. {_RETRY_ADVICE}"
 )
 
 
 def blocked_message(url: str, page_served: bool | None) -> str:
-    """Describe a refusal according to what was served before it, if known."""
+    """Describe a refusal according to ``ResponseRecorder.page_served()``."""
 
     if page_served is None:
         template = UNKNOWN_LOAD_BLOCKED_MESSAGE

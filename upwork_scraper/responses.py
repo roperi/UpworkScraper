@@ -22,8 +22,7 @@ class ResponseRecorder:
 
     def __init__(self, host: str = UPWORK_HOST):
         self.host = host
-        self._served = False
-        self._seen_document = False
+        self._page_statuses: set[int] = set()
         self._documents: list[dict] = []
         self._refused: list[dict] = []
         self._background_logged = 0
@@ -59,7 +58,7 @@ class ResponseRecorder:
             # Redirects are reported here and never as a received response.
             redirect = params.get("redirectResponse")
             if redirect and params.get("type") == "Document" and self._ours(redirect["url"]):
-                self._served = self._served or 300 <= redirect["status"] < 400
+                self._page_statuses.add(redirect["status"])
             if request_id is not None:
                 self._requests[request_id] = (params["request"]["url"], params.get("type"))
         elif method == "Network.responseReceivedExtraInfo":
@@ -77,8 +76,7 @@ class ResponseRecorder:
             return
         record = {"url": url, **_record_of(status, response)}
         if params.get("type") == "Document":
-            self._seen_document = True
-            self._served = self._served or 200 <= status < 400
+            self._page_statuses.add(status)
             self._documents.append(record)
             if request_id is not None:
                 self._settled.add(request_id)
@@ -106,11 +104,15 @@ class ResponseRecorder:
         return hostname == self.host or hostname.endswith(f".{self.host}")
 
     def page_served(self) -> bool | None:
-        """Whether Upwork answered a page load with 2xx/3xx; ``None`` if unknown."""
+        """Classify the page loads seen so far.
 
-        if self._served:
+        ``True``: one was answered with 2xx/3xx. ``False``: some were recorded
+        and every one was a 403. ``None``: neither, so nothing can be claimed.
+        """
+
+        if any(200 <= status < 400 for status in self._page_statuses):
             return True
-        return False if self._seen_document else None
+        return False if self._page_statuses == {403} else None
 
     def log(self, driver, logger: logging.Logger) -> None:
         """Log what has arrived since the last call.
