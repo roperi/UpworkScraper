@@ -162,16 +162,17 @@ runs.
 
 ### Cloudflare block pages
 
-Occasionally Cloudflare serves its **"Sorry, you have been blocked"** / **"Attention Required!"** page
-instead of Upwork. That page is a request refusal, not a login failure: no cookie, reload, or wait
-inside the browser will get past it. When the first load is refused, the request never reaches Upwork:
-it is Cloudflare's bot scoring rejecting the automated browser session. The same machine and network
-usually still load Upwork normally in Chrome, and a `curl` request from that machine is blocked
-outright, so it does not indicate a network fault.
+Occasionally Cloudflare serves its **"Sorry, you have been blocked"** / **"Attention Required!"**
+page instead of Upwork. That page is a request refusal, not a login failure: no cookie, reload, or
+wait inside the browser will get past it. When the first load is refused, the request never reaches
+Upwork: it is Cloudflare's bot scoring rejecting the automated browser session. The same machine and
+network usually still load Upwork normally in Chrome, and a `curl` request from that machine is
+blocked outright, so it does not indicate a network fault.
 
 The block page can also replace a later load, after Upwork has answered an earlier page request with
-a page or a redirect. The cause of that is not known. The error message says which case occurred, or that it is unknown when no page
-load was recorded. After detecting the block page the scraper makes no further navigation.
+a page or a redirect. The cause of that is not known. The error message says which case occurred, or
+that it is unknown when no page load was recorded. After detecting the block page the scraper makes
+no further navigation.
 
 The scraper detects that page and stops immediately with a message naming the block instead of
 scrolling an empty feed. Every run also logs the HTTP outcome of each Upwork document load,
@@ -189,10 +190,10 @@ scheme, host, path, and the same three headers (no query string, body, cookies, 
 [INFO] Refused background response 403 for https://www.upwork.com/example/path (cf-ray=example, cf-mitigated=-, retry-after=-)
 ```
 
-This includes refused responses that the browser itself rejects, for example because of CORS. At most
-20 such lines are written per run, followed by a count of the rest. Requests that fail without any
-response, or that workers make, may not appear. Review log lines before sharing them, because paths
-can contain identifiers.
+This includes refused responses that the browser itself rejects, for example because of CORS. At
+most 20 such lines are written per run, followed by a count of the rest. Requests that fail without
+any response, or that workers make, may not appear. Review log lines before sharing them, because
+paths can contain identifiers.
 
 Authentication is reported as ready only after a job tile renders. If the Best Matches address shows
 neither a job tile, a login form, nor the block page within 45 seconds, a scrape logs a warning that
@@ -236,10 +237,10 @@ Validate the live Upwork login without scraping or changing the jobs database:
 uv run upwork-scraper --validate-login
 ```
 
-This opens the dedicated visible browser profile and waits for any Upwork security verification
-or two-factor authentication. Validation fails if no job tile renders to confirm the session. For accounts connected through Google or Apple, complete the
-provider login in this browser window. It is a manual integration check and is not part of the
-automated test suite or CI.
+This opens the dedicated visible browser profile and waits for any Upwork security verification or
+two-factor authentication. Validation fails if no job tile renders to confirm the session. For
+accounts connected through Google or Apple, complete the provider login in this browser window. It
+is a manual integration check and is not part of the automated test suite or CI.
 
 The CLI also supports these overrides for one run:
 
