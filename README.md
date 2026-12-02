@@ -163,11 +163,15 @@ runs.
 ### Cloudflare block pages
 
 Occasionally Cloudflare serves its **"Sorry, you have been blocked"** / **"Attention Required!"** page
-instead of Upwork. That page is a request refusal, not a login failure: the request never reaches
-Upwork, so no cookie, reload, or wait inside the browser will get past it. It is Cloudflare's bot
-scoring rejecting the automated browser session. The same machine and network usually still load
-Upwork normally in Chrome, and a `curl` request from that machine is blocked outright, so it does not
-indicate a network fault.
+instead of Upwork. That page is a request refusal, not a login failure: no cookie, reload, or wait
+inside the browser will get past it. When the first load is refused, the request never reaches Upwork:
+it is Cloudflare's bot scoring rejecting the automated browser session. The same machine and network
+usually still load Upwork normally in Chrome, and a `curl` request from that machine is blocked
+outright, so it does not indicate a network fault.
+
+The block page can also replace a later load, after Upwork has already served a page. The cause of
+that is not known. The error message says which case occurred, or that it is unknown when no page
+load was recorded. After detecting the block page the scraper makes no further navigation.
 
 The scraper detects that page and stops immediately with a message naming the block instead of
 scrolling an empty feed. Every run also logs the HTTP outcome of each Upwork document load,
@@ -177,6 +181,21 @@ including the status, `cf-ray`, `cf-mitigated`, and `retry-after` values, for ex
 [INFO] Response 403 for https://www.upwork.com/nx/find-work/best-matches (cf-ray=9d2f...-LHR, cf-mitigated=challenge)
 [INFO] Response 200 for https://www.upwork.com/nx/s/find-work/best-matches (cf-ray=9d2f...-LHR, cf-mitigated=-)
 ```
+
+Background requests to Upwork that are answered with 401, 403, or 429 are logged too, with only the
+scheme, host, path, and the same three headers (no query string, body, cookies, or other headers):
+
+```
+[INFO] Refused background response 403 for https://www.upwork.com/example/path (cf-ray=example, cf-mitigated=-, retry-after=-)
+```
+
+At most 20 such lines are written per run, followed by a count of the rest. Some failed requests may
+not appear, for example cross-origin requests that the browser rejects. Review log lines before
+sharing them, because paths can contain identifiers.
+
+Authentication is reported as ready only after a job tile renders. If the Best Matches address shows
+neither a job tile, a login form, nor the block page within 45 seconds, a scrape logs a warning that
+authentication is unconfirmed and continues, so that a snapshot is still saved.
 
 Because each retry from the same session extends the block:
 
@@ -215,7 +234,7 @@ uv run upwork-scraper --validate-login
 ```
 
 This opens the dedicated visible browser profile and waits for any Upwork security verification
-or two-factor authentication. For accounts connected through Google or Apple, complete the
+or two-factor authentication. Validation fails if no job tile renders to confirm the session. For accounts connected through Google or Apple, complete the
 provider login in this browser window. It is a manual integration check and is not part of the
 automated test suite or CI.
 
