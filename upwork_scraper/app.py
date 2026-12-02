@@ -7,11 +7,14 @@ import logging
 import queue
 import random
 import re
+import signal
 import sqlite3
 import sys
 import threading
 import time
 from argparse import ArgumentParser
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field, replace
 from datetime import datetime
 from pathlib import Path
@@ -568,6 +571,28 @@ def _close_browser(driver, logger: logging.Logger) -> None:
         logger.warning("Browser was already closed")
 
 
+@contextmanager
+def _interrupt_flag() -> Iterator[list[bool]]:
+    """Record Ctrl+C instead of raising, so that a database write is never cut short.
+
+    The yielded list becomes non-empty on SIGINT. A caller's own handler, or an
+    ignored signal, is left alone.
+    """
+
+    interrupted: list[bool] = []
+    if (
+        threading.current_thread() is not threading.main_thread()
+        or signal.getsignal(signal.SIGINT) is not signal.default_int_handler
+    ):
+        yield interrupted
+        return
+    signal.signal(signal.SIGINT, lambda *_: interrupted.append(True))
+    try:
+        yield interrupted
+    finally:
+        signal.signal(signal.SIGINT, signal.default_int_handler)
+
+
 def _format_worker(
     pending: queue.SimpleQueue, done: queue.SimpleQueue, stop: threading.Event, settings
 ) -> None:
@@ -586,6 +611,7 @@ def _format_worker(
                 api_key=settings.openrouter_api_key,
                 model=settings.openrouter_model,
                 on_usage=usage.append,
+                cancelled=stop.is_set,
             )
         except BaseException as exc:  # always report back, or the main thread waits forever
             error = type(exc).__name__
@@ -596,7 +622,8 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
     """Store a model-formatted description for jobs inserted in this run.
 
     Calls run in parallel and each result is committed as it arrives. Best effort:
-    a failure leaves the column NULL and never affects the scrape.
+    a failure leaves the column NULL and never affects the scrape. Ctrl+C stops
+    the step without waiting for calls in flight.
     """
 
     formatted = tokens = 0
@@ -618,57 +645,72 @@ def _format_new_jobs(job_ids: list[str], conn, cursor, settings, logger) -> None
         except Exception as exc:
             logger.warning("Formatting job failed: %s", type(exc).__name__)
 
-    started = last_line = time.monotonic()
-    if total:
-        logger.info(
-            "Formatting %d job descriptions (up to %d at a time); scraped jobs are already "
-            "saved, so it is safe to interrupt with Ctrl+C",
-            total,
-            MAX_PARALLEL_FORMAT_CALLS,
-        )
-    # Daemon threads, not concurrent.futures: its workers are joined at interpreter
-    # exit, so a call blocked in HTTP would keep an interrupted run alive.
-    for _ in range(min(MAX_PARALLEL_FORMAT_CALLS, total)):
-        threading.Thread(
-            target=_format_worker, args=(pending, done, stop, settings), daemon=True
-        ).start()
-
     completed = 0
-    while completed < total:
-        try:
-            job_id, result, usage, error = done.get(timeout=FORMAT_POLL_SECONDS)
-        except queue.Empty:
-            now = time.monotonic()
-            if now - last_line >= FORMAT_HEARTBEAT_SECONDS:
-                logger.info(
-                    "Still formatting: %d/%d completed (%.0f s elapsed)",
-                    completed,
-                    total,
-                    now - started,
-                )
-                last_line = now
-            continue
-        completed += 1
-        tokens += sum(usage)
-        if error is not None:
-            logger.warning("Formatting job failed: %s", error)
-        if result is not None:
+    with _interrupt_flag() as interrupted:
+        started = last_line = time.monotonic()
+        if total:
+            logger.info(
+                "Formatting %d job descriptions (up to %d at a time); scraped jobs are already "
+                "saved, so it is safe to interrupt with Ctrl+C",
+                total,
+                MAX_PARALLEL_FORMAT_CALLS,
+            )
+        # Daemon threads, not concurrent.futures: its workers are joined at interpreter
+        # exit, so a call blocked in HTTP would keep an interrupted run alive.
+        for _ in range(min(MAX_PARALLEL_FORMAT_CALLS, total)):
+            threading.Thread(
+                target=_format_worker, args=(pending, done, stop, settings), daemon=True
+            ).start()
+
+        while completed < total:
+            if interrupted:
+                stop.set()
             try:
-                cursor.execute(
-                    "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
-                    (result, job_id),
+                # Once stopped, only collect the results that have already arrived.
+                job_id, result, usage, error = done.get(
+                    block=not stop.is_set(), timeout=FORMAT_POLL_SECONDS
                 )
-                conn.commit()
-                formatted += 1
-            except Exception as exc:
-                conn.rollback()
-                logger.warning("Formatting job failed: %s", type(exc).__name__)
-        last_line = time.monotonic()
-        logger.info(
-            "Description formatting progress: %d/%d completed (%.0f s elapsed)",
-            completed,
+            except queue.Empty:
+                if stop.is_set():
+                    break
+                now = time.monotonic()
+                if now - last_line >= FORMAT_HEARTBEAT_SECONDS:
+                    logger.info(
+                        "Still formatting: %d/%d completed (%.0f s elapsed)",
+                        completed,
+                        total,
+                        now - started,
+                    )
+                    last_line = now
+                continue
+            completed += 1
+            tokens += sum(usage)
+            if error is not None:
+                logger.warning("Formatting job failed: %s", error)
+            if result is not None:
+                try:
+                    cursor.execute(
+                        "UPDATE jobs SET job_description_formatted = ? WHERE job_id = ?",
+                        (result, job_id),
+                    )
+                    conn.commit()
+                    formatted += 1
+                except Exception as exc:
+                    conn.rollback()
+                    logger.warning("Formatting job failed: %s", type(exc).__name__)
+            last_line = time.monotonic()
+            logger.info(
+                "Description formatting progress: %d/%d completed (%.0f s elapsed)",
+                completed,
+                total,
+                last_line - started,
+            )
+    if stop.is_set() and completed < total:
+        logger.warning(
+            "Formatting interrupted: %d of %d jobs left unformatted; scraped jobs and "
+            "completed results are saved",
+            total - completed,
             total,
-            last_line - started,
         )
 
     if skipped:

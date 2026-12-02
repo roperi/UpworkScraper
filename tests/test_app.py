@@ -1,6 +1,8 @@
 import json
 import logging
+import os
 import re
+import signal
 import sqlite3
 import threading
 import time
@@ -1391,3 +1393,35 @@ def test_heartbeat_is_logged_when_nothing_completes(monkeypatch, tmp_path, caplo
 
     assert seen == [True]
     assert FORMAT_KEY not in caplog.text
+
+
+def test_interrupt_starts_no_queued_call_and_restores_the_handler(monkeypatch, tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    release = threading.Event()
+    lock = threading.Lock()
+    workers = []
+
+    class Post(RecordingPost):
+        def __call__(self, *args):
+            with lock:
+                workers.append(threading.current_thread())
+                if len(workers) == app.MAX_PARALLEL_FORMAT_CALLS:
+                    os.kill(os.getpid(), signal.SIGINT)
+            release.wait(5)
+            return super().__call__(*args)
+
+    previous = signal.signal(signal.SIGINT, signal.default_int_handler)
+    try:
+        conn = _live_run(monkeypatch, tmp_path, 10, Post())
+        assert signal.getsignal(signal.SIGINT) is signal.default_int_handler
+    except KeyboardInterrupt:
+        pytest.fail("Ctrl+C was not handled")
+    finally:
+        signal.signal(signal.SIGINT, previous)
+        release.set()
+    for worker in workers:
+        worker.join(5)
+
+    assert len(workers) == app.MAX_PARALLEL_FORMAT_CALLS
+    assert "Formatting interrupted: 10 of 10 jobs left unformatted" in caplog.text
+    assert conn.execute("SELECT COUNT(*) FROM jobs").fetchone() == (10,)

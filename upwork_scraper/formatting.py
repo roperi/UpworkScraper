@@ -88,6 +88,7 @@ def format_description(
     model: str,
     post: Post = urllib_post,
     on_usage: Callable[[int], None] | None = None,
+    cancelled: Callable[[], bool] = lambda: False,
 ) -> str | None:
     """Return a structured version of ``text``, or ``None`` when it cannot be trusted.
 
@@ -120,6 +121,8 @@ def format_description(
         if status == -1 or _retryable(status):
             if attempt == 1:
                 time.sleep(RETRY_DELAY_SECONDS)
+                if cancelled():
+                    return None
                 continue
             reason = "TimeoutError" if status == -1 else f"HTTP {status}"
             logger.warning("Description formatting failed (model=%s): %s", model, reason)

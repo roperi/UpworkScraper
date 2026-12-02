@@ -247,3 +247,9 @@ def test_default_transport_returns_http_status_and_maps_timeout(monkeypatch):
     monkeypatch.setattr(formatting.urllib.request, "urlopen", raise_timeout)
     with pytest.raises(TimeoutError):
         formatting.urllib_post("https://x.invalid", {}, b"{}", 1)
+
+
+def test_no_retry_once_cancelled():
+    post = FakePost(TimeoutError(), reply(STRUCTURED))
+    assert run(post, cancelled=lambda: True) is None
+    assert len(post.calls) == 1
