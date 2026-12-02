@@ -189,9 +189,10 @@ scheme, host, path, and the same three headers (no query string, body, cookies, 
 [INFO] Refused background response 403 for https://www.upwork.com/example/path (cf-ray=example, cf-mitigated=-, retry-after=-)
 ```
 
-At most 20 such lines are written per run, followed by a count of the rest. Some failed requests may
-not appear, for example cross-origin requests that the browser rejects. Review log lines before
-sharing them, because paths can contain identifiers.
+This includes refused responses that the browser itself rejects, for example because of CORS. At most
+20 such lines are written per run, followed by a count of the rest. Requests that fail without any
+response, or that workers make, may not appear. Review log lines before sharing them, because paths
+can contain identifiers.
 
 Authentication is reported as ready only after a job tile renders. If the Best Matches address shows
 neither a job tile, a login form, nor the block page within 45 seconds, a scrape logs a warning that

@@ -1,5 +1,6 @@
 import json
 
+import pytest
 from selenium.common.exceptions import WebDriverException
 
 from upwork_scraper.responses import BACKGROUND_LOG_LIMIT, ResponseRecorder
@@ -177,3 +178,116 @@ def test_unavailable_performance_log_is_ignored():
 
     assert logger.lines == []
     assert recorder.page_served() is None
+
+
+def _sent(request_id, url, kind="Fetch"):
+    return _entry(
+        "Network.requestWillBeSent",
+        {"requestId": request_id, "type": kind, "request": {"url": url}},
+    )
+
+
+def _extra(request_id, status=403, headers=None):
+    return _entry(
+        "Network.responseReceivedExtraInfo",
+        {"requestId": request_id, "statusCode": status, "headers": headers or {}},
+    )
+
+
+def _received(request_id, url, status=403, kind="Fetch"):
+    return _entry(
+        "Network.responseReceived",
+        {
+            "requestId": request_id,
+            "type": kind,
+            "response": {"url": url, "status": status, "headers": {}},
+        },
+    )
+
+
+def _logged(*batches):
+    """Drain and log each batch in turn, as successive calls during a run do."""
+
+    driver = LogDriver(*batches)
+    logger = Logger()
+    recorder = ResponseRecorder()
+    for _batch in batches:
+        recorder.log(driver, logger)
+    recorder.finish(driver, logger)
+    return logger.lines
+
+
+REFUSED_LINE = (
+    f"Refused background response 403 for {API_URL} (cf-ray=-, cf-mitigated=-, retry-after=-)"
+)
+
+
+def test_refusal_rejected_for_cors_is_logged_from_extra_info():
+    headers = {"CF-Ray": "abc-XYZ", "cf-mitigated": "block", "set-cookie": "session=SECRET"}
+
+    lines = _logged(
+        [
+            _sent("1", f"{API_URL}?token=SECRET"),
+            _extra("1", 403, headers),
+            _entry("Network.loadingFailed", {"requestId": "1", "errorText": "net::ERR_FAILED"}),
+        ]
+    )
+
+    assert lines == [
+        f"Refused background response 403 for {API_URL} "
+        "(cf-ray=abc-XYZ, cf-mitigated=block, retry-after=-)"
+    ]
+
+
+@pytest.mark.parametrize("extra_first", [True, False])
+@pytest.mark.parametrize("split", [True, False])
+def test_a_request_reported_by_both_events_is_logged_once(extra_first, split):
+    events = [_extra("1"), _received("1", API_URL)]
+    if not extra_first:
+        events.reverse()
+    first, second = events
+    sent = _sent("1", API_URL)
+    batches = ([sent, first], [second]) if split else ([sent, first, second],)
+
+    assert _logged(*batches) == [REFUSED_LINE]
+
+
+@pytest.mark.parametrize("extra_first", [True, False])
+@pytest.mark.parametrize("split", [True, False])
+def test_documents_never_appear_as_background_lines(extra_first, split):
+    events = [_extra("1"), _received("1", FEED_URL, kind="Document")]
+    if not extra_first:
+        events.reverse()
+    first, second = events
+    sent = _sent("1", FEED_URL, "Document")
+    batches = ([sent, first], [second]) if split else ([sent, first, second],)
+
+    assert [line.split(" for ")[0] for line in _logged(*batches)] == ["Response 403"]
+
+
+def test_extra_info_waits_for_the_request_that_names_its_url():
+    assert _logged([_extra("1")], [_sent("1", API_URL)]) == [REFUSED_LINE]
+
+
+def test_extra_info_for_a_redirected_request_uses_the_final_url():
+    lines = _logged(
+        [_sent("1", "https://www.upwork.com/old"), _extra("1", 302), _extra("1")]
+        + [_sent("1", API_URL)]
+    )
+
+    assert lines == [REFUSED_LINE]
+
+
+def test_extra_info_is_filtered_by_status_host_and_known_url():
+    assert (
+        _logged(
+            [
+                _sent("1", API_URL),
+                _extra("1", 200),
+                _sent("2", "https://example.com/third-party"),
+                _extra("2"),
+                _extra("3"),
+            ]
+        )
+        == []
+    )

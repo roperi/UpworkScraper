@@ -28,6 +28,11 @@ class ResponseRecorder:
         self._refused: list[dict] = []
         self._background_logged = 0
         self._background_dropped = 0
+        # Per request ID: the latest URL and type, refusals seen only as extra
+        # information so far, and requests that need no further background line.
+        self._requests: dict[str, tuple[str, str | None]] = {}
+        self._unmatched: dict[str, dict] = {}
+        self._settled: set[str] = set()
 
     def drain(self, driver) -> None:
         """Read new entries; an unavailable log leaves the run unaffected."""
@@ -46,29 +51,55 @@ class ResponseRecorder:
                 self._record(message["method"], message["params"])
             except (AttributeError, KeyError, TypeError, ValueError):
                 continue
+        self._match_unmatched()
 
     def _record(self, method: str, params: dict) -> None:
+        request_id = params.get("requestId")
         if method == "Network.requestWillBeSent":
             # Redirects are reported here and never as a received response.
             redirect = params.get("redirectResponse")
             if redirect and params.get("type") == "Document" and self._ours(redirect["url"]):
                 self._served = self._served or 300 <= redirect["status"] < 400
-            return
-        if method != "Network.responseReceived":
-            return
+            if request_id is not None:
+                self._requests[request_id] = (params["request"]["url"], params.get("type"))
+        elif method == "Network.responseReceivedExtraInfo":
+            # A response that Chrome rejects, for CORS for instance, is reported
+            # only here: with a status and headers, but without a URL or type.
+            if request_id is not None and params["statusCode"] in REFUSED_STATUSES:
+                self._unmatched[request_id] = _record_of(params["statusCode"], params)
+        elif method == "Network.responseReceived":
+            self._received(request_id, params)
+
+    def _received(self, request_id: str | None, params: dict) -> None:
         response = params["response"]
         url, status = response["url"], response["status"]
         if not self._ours(url):
             return
-        headers = {key.lower(): value for key, value in (response.get("headers") or {}).items()}
-        record = {"url": url, "status": status}
-        record.update({header: headers.get(header) for header in LOGGED_HEADERS})
+        record = {"url": url, **_record_of(status, response)}
         if params.get("type") == "Document":
             self._seen_document = True
             self._served = self._served or 200 <= status < 400
             self._documents.append(record)
+            if request_id is not None:
+                self._settled.add(request_id)
         elif status in REFUSED_STATUSES:
-            self._refused.append(record)
+            self._add_refused(request_id, record)
+
+    def _match_unmatched(self) -> None:
+        """Name the refusals known only from extra information, once possible."""
+
+        for request_id in [key for key in self._unmatched if key in self._requests]:
+            record = self._unmatched.pop(request_id)
+            url, kind = self._requests[request_id]
+            if kind != "Document" and self._ours(url):
+                self._add_refused(request_id, {"url": url, **record})
+
+    def _add_refused(self, request_id: str | None, record: dict) -> None:
+        if request_id is not None:
+            if request_id in self._settled:
+                return
+            self._settled.add(request_id)
+        self._refused.append(record)
 
     def _ours(self, url: str) -> bool:
         hostname = urlsplit(url).hostname or ""
@@ -114,6 +145,13 @@ class ResponseRecorder:
         if self._background_dropped:
             logger.info("%d more refused background responses not logged", self._background_dropped)
             self._background_dropped = 0
+
+
+def _record_of(status: int, source: dict) -> dict:
+    """Keep the status and the logged headers; nothing else is retained."""
+
+    headers = {key.lower(): value for key, value in (source.get("headers") or {}).items()}
+    return {"status": status, **{header: headers.get(header) for header in LOGGED_HEADERS}}
 
 
 def _details(record: dict) -> str:
