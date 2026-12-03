@@ -39,6 +39,7 @@ import paths changed.
 
 ### Changed
 
+- The README explains how to check the scraper's browser profile by hand after an intermittent block.
 - Skills and proposal buckets are now parsed in both Best Matches tile layouts, and the bare
   `Proposals:` label is no longer stored as a value (#24).
 
