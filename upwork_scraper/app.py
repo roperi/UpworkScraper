@@ -519,12 +519,12 @@ def _process_jobs(
                 # never replace a stored value.
                 if stored_proposals == scraped_proposals or not scraped_proposals:
                     unchanged += 1
-                    continue
-                cursor.execute(
-                    "UPDATE jobs SET job_proposals = ?, updated_at = ? WHERE job_id = ?",
-                    (details["job_proposals"], datetime.now(), details["job_id"]),
-                )
-                updated += 1
+                else:
+                    cursor.execute(
+                        "UPDATE jobs SET job_proposals = ?, updated_at = ? WHERE job_id = ?",
+                        (details["job_proposals"], datetime.now(), details["job_id"]),
+                    )
+                    updated += 1
             else:
                 cursor.execute(
                     "INSERT INTO jobs (job_id, job_url, job_title, posted_date, "
