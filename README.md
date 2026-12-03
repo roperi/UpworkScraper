@@ -165,9 +165,9 @@ runs.
 Occasionally Cloudflare serves its **"Sorry, you have been blocked"** / **"Attention Required!"**
 page instead of Upwork. That page is a request refusal, not a login failure: no cookie, reload, or
 wait inside the browser will get past it. When the first load is refused, the request never reaches
-Upwork: it is Cloudflare's bot scoring rejecting the automated browser session. The same machine and
-network usually still load Upwork normally in Chrome, and a `curl` request from that machine is
-blocked outright, so it does not indicate a network fault.
+Upwork: most likely Cloudflare's bot scoring is rejecting the automated browser session. The same
+machine and network usually still load Upwork normally in Chrome, and a `curl` request from that
+machine is blocked outright, so it does not indicate a network fault.
 
 The block page can also replace a later load, after Upwork has answered an earlier page request with
 a page or a redirect (2xx or 3xx). The cause of that is not known. The error message reports a later
@@ -223,6 +223,19 @@ Because each retry from the same session extends the block:
   browse a little, so the profile carries normal cookies before automated runs reuse it.
 * A proxy (`UPWORK_PROXY_SERVER`) only helps when the route itself is the problem. If your normal
   browser works from the same connection, changing proxies will not raise the automation score.
+
+Blocks can be intermittent, and their cause is not always known. Background requests may be refused
+shortly before the block page appears. If a block happens, do not rerun right away. Later, with the
+scraper stopped, open the scraper's browser profile by hand and check that Best Matches loads:
+
+```bash
+chromium --user-data-dir="<scraper-profile-directory>" https://www.upwork.com/nx/s/find-work/best-matches
+```
+
+Replace the placeholder with the directory set for `UPWORK_BROWSER_PROFILE_DIR`, or the default one
+if you have not set it. Use your own browser command and proxy settings if they differ. If you are
+asked to sign in, do so. If you see the block page, stop and wait longer. Otherwise close the browser
+fully and run the scraper once. This does not guarantee that the next run will succeed.
 
 The browser major version is detected automatically. Users should not normally maintain a Chrome version list.
 
