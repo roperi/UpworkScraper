@@ -165,9 +165,9 @@ runs.
 Occasionally Cloudflare serves its **"Sorry, you have been blocked"** / **"Attention Required!"**
 page instead of Upwork. That page is a request refusal, not a login failure: no cookie, reload, or
 wait inside the browser will get past it. When the first load is refused, the request never reaches
-Upwork: most likely Cloudflare's bot scoring is rejecting the automated browser session. The same machine and
-network usually still load Upwork normally in Chrome, and a `curl` request from that machine is
-blocked outright, so it does not indicate a network fault.
+Upwork: most likely Cloudflare's bot scoring is rejecting the automated browser session. The same
+machine and network usually still load Upwork normally in Chrome, and a `curl` request from that
+machine is blocked outright, so it does not indicate a network fault.
 
 The block page can also replace a later load, after Upwork has answered an earlier page request with
 a page or a redirect (2xx or 3xx). The cause of that is not known. The error message reports a later
