@@ -52,6 +52,7 @@ import paths changed.
 
 ### Fixed
 
+- Scrape progress lines are no longer skipped when the job at a reporting step is unchanged.
 - The block message now claims the request never reached Upwork only when every recorded Upwork page
   response was a 403. After a 2xx or 3xx it reports a later refusal, and otherwise it says that this
   is not known. No further navigation follows a refusal, including from a redirect to login, and a

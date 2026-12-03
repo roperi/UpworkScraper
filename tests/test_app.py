@@ -1610,3 +1610,34 @@ def test_a_run_logs_refusals_with_their_step_and_keeps_held_ones_on_error(
     assert len(lines) == 2
     assert "/api/timed " in lines[0] and lines[0].endswith("step=scrolling)")
     assert "/api/held " in lines[1] and lines[1].endswith("time=-, step=-)")
+
+
+def test_process_jobs_logs_progress_when_the_reporting_job_is_unchanged(monkeypatch):
+    monkeypatch.setattr(
+        app,
+        "parse_job_details",
+        lambda _rows, job_url: {
+            "job_id": job_url,
+            "job_tags": "Python",
+            "job_proposals": "Less than 5",
+        },
+    )
+
+    class Cursor:
+        def execute(self, *_args):
+            return None
+
+        def fetchone(self):
+            return ("Less than 5",)
+
+    logger = FakeLogger()
+    urls = [f"url-{number}" for number in range(7)]
+
+    app._process_jobs(["post"] * 7, urls, Cursor(), logger)
+
+    steps = [
+        args[1]
+        for level, args in logger.messages
+        if level == "info" and args[0].startswith("Processed ")
+    ]
+    assert steps == [5, 7]
