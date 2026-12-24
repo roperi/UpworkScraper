@@ -26,6 +26,11 @@ Install the optional pre-commit hooks if you will contribute regularly:
 uv run pre-commit install
 ```
 
+The hooks run Ruff and Gitleaks before each commit. Install
+[Gitleaks](https://github.com/gitleaks/gitleaks/releases) separately and make sure it is on your
+`PATH`; the hook is pinned to `v8.30.1`. If it reports a real secret, stop and rotate it before
+committing. Do not bypass the hook unless you have reviewed the finding and it is a false positive.
+
 ## Local checks
 
 Before opening a pull request, run the complete quality gate:
